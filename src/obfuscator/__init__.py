@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """SB3 -> 混淆 Python 单向转换器。
 
 流程：
@@ -35,7 +35,7 @@ from .folding import fold_project
 from .foreign_names import collect_foreign_method_names
 from .payload import build_payload, compile_module, loader_source
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 
 class ObfuscationError(Exception):
@@ -324,7 +324,8 @@ def obfuscate_sb3(input_path: str,
             seed=seed,
             frame_check=not native,
             self_hash=not native,
-            selfcheck_salt=spec.recipe.license_bind or b'')
+            selfcheck_salt=spec.recipe.license_bind or b'',
+            decoy_entries=result.decoy_entries)
 
         if native:
             from .native import build_native

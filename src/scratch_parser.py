@@ -1535,8 +1535,13 @@ class ScratchParser:
             return Expr(ExprType.FUNCTION_CALL, name='touching', args=[make_string(obj)])
 
         elif opcode == 'sensing_distanceto':
+            # Scratch 3 标准输入名是 DISTANCETO（内部菜单块字段为
+            # DISTANCETOMENU）；旧版/简化数据可能写成 DISTANCEMENU。
             obj = self.parse_menu(
-                raw, 'DISTANCEMENU', 'DISTANCEMENU', '_mouse_')
+                raw, 'DISTANCETOMENU', 'DISTANCETOMENU', '_mouse_')
+            if obj == '_mouse_' and 'DISTANCETOMENU' not in raw.inputs:
+                obj = self.parse_menu(
+                    raw, 'DISTANCEMENU', 'DISTANCEMENU', '_mouse_')
             return Expr(ExprType.FUNCTION_CALL, name='distance_to', args=[make_string(obj)])
 
         elif opcode == 'sensing_touchingcolor':

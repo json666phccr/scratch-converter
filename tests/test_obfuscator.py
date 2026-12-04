@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1085,6 +1086,163 @@ def test_decoy_structure_perturbed():
     return True
 
 
+def test_memory_code_tamper_detected():
+    """OBF-2n 报告攻击 B：保留原文件、只在内存改写入口函数 -> Silent Corrupt
+
+    磁盘自校验看不到内存改写；新增的 code object 摘要必须命中。
+    """
+    print("[测试105n] 内存代码篡改检测")
+
+    with tempfile.TemporaryDirectory() as folder:
+        project_json = make_project({
+            "hat": block("event_whenflagclicked", None, None, top_level=True),
+        }, name="MemSprite")
+        project_json["targets"].insert(0, _stage_target())
+        sb3 = _write_sb3(folder, project_json)
+        output = os.path.join(folder, "protected.py")
+        obfuscate_sb3(sb3, output, embed_assets=True, seed=47)
+
+        source = open(output, encoding="utf-8").read()
+        lines = source.splitlines()
+        index = next(i for i, line in enumerate(lines)
+                     if re.match(r'^def _\w+\(\):$', line))
+        lines.insert(index + 1, '    pass')
+        mutated = "\n".join(lines) + "\n"
+        mutated_path = os.path.join(folder, "mutated.py")
+        with open(mutated_path, "w", encoding="utf-8",
+                  newline='\n') as handle:
+            handle.write(mutated)
+
+        probe = os.path.join(folder, "probe.py")
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os, sys\n"
+                "os.environ['SDL_VIDEODRIVER'] = 'dummy'\n"
+                "os.environ['SDL_AUDIODRIVER'] = 'dummy'\n"
+                "path, mutated = sys.argv[1], sys.argv[2]\n"
+                "sys.argv = [path, '--headless', '--frames', '5', "
+                "'--no-audio']\n"
+                "src = open(mutated, encoding='utf-8').read()\n"
+                "rc = 0\n"
+                "try:\n"
+                "    exec(compile(src, path, 'exec'),\n"
+                "         {'__name__': '__main__', '__file__': path})\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code if isinstance(exc.code, int) else 0\n"
+                "except BaseException:\n"
+                "    rc = 1\n"
+                "sys.exit(rc)\n"
+            )
+        proc = subprocess.run(
+            [sys.executable, probe, output, mutated_path],
+            capture_output=True, text=True, timeout=180,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "SCRATCH_OBF_DEBUG": "1"})
+        assert 'integrity' in (proc.stderr or ''), proc.stderr[-500:]
+        assert proc.returncode != 0, "内存改写后应 Silent Corrupt"
+
+    print("  [PASS] 内存代码篡改检测通过")
+    return True
+
+
+def test_audit_hook_guard():
+    """OBF-2o 报告 D1：运行期新增审计钩子应命中守卫（Silent Corrupt）"""
+    print("[测试105o] 审计钩子守卫")
+
+    with tempfile.TemporaryDirectory() as folder:
+        project_json = make_project({
+            "hat": block("event_whenflagclicked", None, None, top_level=True),
+        }, name="AuditSprite")
+        project_json["targets"].insert(0, _stage_target())
+        sb3 = _write_sb3(folder, project_json)
+        output = os.path.join(folder, "protected.py")
+        obfuscate_sb3(sb3, output, embed_assets=True, seed=53)
+
+        probe = os.path.join(folder, "probe.py")
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os, sys\n"
+                "os.environ['SDL_VIDEODRIVER'] = 'dummy'\n"
+                "os.environ['SDL_AUDIODRIVER'] = 'dummy'\n"
+                "path = sys.argv[1]\n"
+                "sys.argv = [path, '--headless', '--frames', '1', "
+                "'--no-audio']\n"
+                "real_exit = sys.exit\n"
+                "class Stop(Exception):\n"
+                "    pass\n"
+                "def fake_exit(code=0):\n"
+                "    raise Stop()\n"
+                "sys.exit = fake_exit\n"
+                "src = open(path, encoding='utf-8').read()\n"
+                "try:\n"
+                "    exec(compile(src, path, 'exec'),\n"
+                "         {'__name__': '__main__', '__file__': path})\n"
+                "except Stop:\n"
+                "    pass\n"
+                "finally:\n"
+                "    sys.exit = real_exit\n"
+                "sys.addaudithook(lambda *a: None)\n"
+            )
+        proc = subprocess.run(
+            [sys.executable, probe, output],
+            capture_output=True, text=True, timeout=180,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "SCRATCH_OBF_DEBUG": "1"})
+        assert 'integrity' in (proc.stderr or ''), proc.stderr[-500:]
+
+    print("  [PASS] 审计钩子守卫通过")
+    return True
+
+
+def test_decoy_clusters_loadable():
+    """OBF-2p 报告 D5：诱饵簇引用的顶层名有哑定义，诱饵可真正加载"""
+    print("[测试105p] 诱饵簇可加载")
+
+    import random as _random
+    from obfuscator.ast_obf import _make_decoy_clusters
+
+    clusters = [
+        "def a(x):\n    return x + 1\ndef b(y):\n    return a(y) * 2\n",
+        "class K:\n    def m(self, z):\n        return z - 1\n"
+        "def make(z):\n    return K().m(z)\n",
+    ]
+    decoys, needed = _make_decoy_clusters(clusters, _random.Random(5), set())
+    assert decoys, "未生成诱饵"
+    assert needed, "未返回需要的顶层名"
+
+    namespace = {name: type(name, (), {}) for name in needed}
+    for source, entry in decoys:
+        exec(compile(source, "<decoy>", "exec"), namespace)
+        assert entry in namespace
+
+    print("  [PASS] 诱饵簇可加载通过")
+    return True
+
+
+def test_sb3obf_rejects_unknown_flags():
+    """OBF-2q 报告 D10：sb3obf 不再静默忽略 --native/--license-*"""
+    print("[测试105q] sb3obf 未知参数")
+
+    converter = os.path.join(_SRC_DIR, "converter.py")
+    proc = subprocess.run(
+        [sys.executable, converter, "sb3obf", "in.sb3", "out.py", "--native"],
+        capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "未知参数" in (proc.stderr or ""), proc.stderr
+
+    proc = subprocess.run(
+        [sys.executable, converter, "sb3obf", "in.sb3", "out.py",
+         "--license-file", "license.dat"],
+        capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "未知参数" in (proc.stderr or ""), proc.stderr
+
+    print("  [PASS] sb3obf 未知参数通过")
+    return True
+
+
 TESTS = [
     test_obfuscator_constant_folding,
     test_obfuscator_end_to_end,
@@ -1103,4 +1261,8 @@ TESTS = [
     test_loader_namespace_minimized,
     test_loader_antihook,
     test_vault_no_plaintext_window,
+    test_memory_code_tamper_detected,
+    test_audit_hook_guard,
+    test_decoy_clusters_loadable,
+    test_sb3obf_rejects_unknown_flags,
 ]

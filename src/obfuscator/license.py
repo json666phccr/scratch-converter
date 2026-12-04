@@ -171,10 +171,11 @@ def verify(public: bytes, msg: bytes, signature: bytes) -> bool:
 
 # ===================== 机器指纹 =====================
 
-def machine_fingerprint() -> bytes:
-    """稳定机器指纹：Windows MachineGuid / Linux machine-id，
-    兜底 MAC + 平台标识。生成端签发与运行端校验必须一致。"""
-    parts = []
+# 指纹格式版本：改动信号集合时递增，避免新旧指纹静默混淆
+FINGERPRINT_TAG = b'fp2'
+
+
+def _machine_id() -> bytes:
     try:
         if sys.platform == 'win32':
             import winreg
@@ -182,23 +183,52 @@ def machine_fingerprint() -> bytes:
                 winreg.HKEY_LOCAL_MACHINE,
                 r'SOFTWARE\Microsoft\Cryptography')
             value, _ = winreg.QueryValueEx(key, 'MachineGuid')
-            parts.append(value.encode('utf-8'))
-        else:
-            for path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
-                try:
-                    with open(path, encoding='utf-8') as handle:
-                        parts.append(handle.read().strip().encode('utf-8'))
-                    break
-                except OSError:
-                    continue
+            return str(value).encode('utf-8')
+        for path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+            try:
+                with open(path, encoding='utf-8') as handle:
+                    return handle.read().strip().encode('utf-8')
+            except OSError:
+                continue
     except OSError:
         pass
-    if not parts:
+    return b''
+
+
+def _mac_address() -> bytes:
+    """返回固定 MAC；uuid.getnode() 的随机兜底（多播位置 1）视为不可用。"""
+    try:
         import uuid
-        parts.append(str(uuid.getnode()).encode('utf-8'))
+        node = uuid.getnode()
+        if node and not (node >> 40) & 1:
+            return f'{node:012x}'.encode('ascii')
+    except Exception:
+        pass
+    return b''
+
+
+def _dmi_uuid() -> bytes:
+    try:
+        with open('/sys/class/dmi/id/product_uuid', encoding='utf-8') as handle:
+            return handle.read().strip().encode('utf-8')
+    except OSError:
+        return b''
+
+
+def fingerprint_signals() -> Tuple[bytes, ...]:
+    """多路信号（固定槽位，缺失为空）：机器 ID / MAC / DMI UUID / 架构。
+
+    单一 machine-id 可被非特权用户伪造（挂载命名空间），多路信号
+    要求同时伪造多处才等价。
+    """
     import platform
-    parts.append(platform.machine().encode('utf-8'))
-    return hashlib.sha256(b'|'.join(parts)).digest()
+    return (FINGERPRINT_TAG, _machine_id(), _mac_address(),
+            _dmi_uuid(), platform.machine().encode('utf-8'))
+
+
+def machine_fingerprint() -> bytes:
+    """稳定机器指纹（生成端签发与运行端校验必须一致）。"""
+    return hashlib.sha256(b'|'.join(fingerprint_signals())).digest()
 
 
 # ===================== 许可证 =====================

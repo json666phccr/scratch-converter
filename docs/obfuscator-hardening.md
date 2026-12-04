@@ -753,3 +753,50 @@ Tier 1+Tier 2 能给到的是“**未适配脚本失效 + 适配成本显著上�
 错机门禁**”，不是“不可还原”。内容级保密仍需要外部密钥或服务端授权
 （当前不做 Tier 3）。
 
+---
+
+## 17. v3.3：外部攻防评估修复（0.15.1 / 混淆器 3.3.0）
+
+外部评估（2026-12，见评估报告的 D1–D11）确认：对“控制运行环境的攻击者”
+无法在纯 Python 内根治。本轮按报告的可落地项逐条处理，并保留如实边界。
+
+| 编号 | 处理 | 实现位置 |
+|---|---|---|
+| D1 审计钩子截获 `exec` | 入口注册 `sys.addaudithook` 守卫，运行期新增钩子即 Silent Corrupt；启动前已装钩子的场景仍不可检测 | `payload.py` 审计守卫段 |
+| D2 自校验只绑定磁盘文件 | 新增**内存 code object 递归摘要**（`co_code`/名字表/参数计数），比对当前帧代码；仅在与构建解释器 patch 版本一致时校验，避免字节码差异误伤 | `payload.py` `_digest_code` + 加载器 |
+| D3 防御与解密可分离 | 纯 Python 无根治；文档重申边界（见 §16.5） | 本文件 |
+| D4 native 仅编译 loader | 本轮不改（把 stage1/簇逐个编译为 `.so` 属结构性改造，成本与文件数显著上升） | — |
+| D5 诱饵不可加载/不执行 | 为诱饵引用的顶层名补空类哑定义；启动后在守护线程里执行每个诱饵跳板（异常吞掉），两个筛选判据同时失效 | `ast_obf.py` + `payload.py` |
+| D6 字符串库可整表枚举 | 未改（需逐调用点令牌，属调用侧改造） | — |
+| D7 指纹单路可伪造 | 指纹改为**多路固定槽位**：机器 ID + 固定 MAC（忽略随机兜底）+ DMI `product_uuid` + 架构；签发端与运行端逐槽一致 | `license.py` + `payload.py` |
+| D8 回拨时钟延长有效期 | 增加单调时间锚点（临时目录记录最大时间，回拨 > 1 天即腐蚀），作为提高成本手段 | `payload.py` 许可证段 |
+| D9 擦除与游戏线程竞争 | `_dec` 遍历前取分段表**局部快照**（bytes 不可变），擦除不再导致 `IndexError` | `payload.py` `_dec` |
+| D10 `sb3obf` 静默忽略参数 | 未知 `--xxx` 直接报错退出，并提示改用 `python -m obfuscator.cli` | `converter.py` |
+| D11 无效转义告警 | 修正运行时模板中的 `"C:\Windows"` 为原始字符串 | `runtime_code/runtime_class.py` |
+
+### 仍未关闭（如实记录）
+
+- **启动前安装的审计钩子**（报告攻击 A）：CPython 不提供枚举接口，
+  纯 Python 无法检测；只能靠 native/服务端边界。
+- **内存代码摘要的覆盖范围**：只覆盖 `co_code`/名字表，不含常量值
+  （期望摘要本身是常量，包含会自指）。改写常量仍需磁盘自校验兜底。
+- **原生产物**：native 模式关闭磁盘自校验与内存摘要（`self_hash=False`），
+  这两项只对纯 Python 产物生效；D4 的 stage1/簇编译未做。
+- **字符串表逐条密钥 / 调用点令牌**（D6）：未实现。
+
+### 复核方式
+
+```bash
+cd src
+python -m obfuscator ../example/scpy_demo.sb3 /tmp/demo_obf.py --seed 1
+# 1) 正常可运行
+python /tmp/demo_obf.py --headless --frames 10 --no-audio
+# 2) 内存改写入口（保留原文件）-> integrity 失败
+# 3) 运行期 sys.addaudithook(...) -> integrity 失败
+```
+
+对应回归测试：`tests/test_obfuscator.py` 中的
+`test_memory_code_tamper_detected`、`test_audit_hook_guard`、
+`test_decoy_clusters_loadable`、`test_sb3obf_rejects_unknown_flags`。
+
+

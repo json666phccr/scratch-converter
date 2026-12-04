@@ -162,8 +162,9 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             self._scrap_ready = False
         font_path = None
         for filename in ("msyh.ttc", "simhei.ttf", "arial.ttf"):
-            candidate = os.path.join(os.environ.get("WINDIR", "C:\Windows"),
-                                     "Fonts", filename)
+            candidate = os.path.join(
+                os.environ.get("WINDIR", r"C:\Windows"),
+                "Fonts", filename)
             if os.path.exists(candidate):
                 font_path = candidate
                 break

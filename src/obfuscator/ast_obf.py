@@ -117,6 +117,8 @@ class ObfResult:
     cluster_helper: str = ''
     clusters: List[str] = field(default_factory=list)  # index = cluster id
     decoy_count: int = 0                                # 已混入 clusters
+    decoy_entries: List[Tuple[str, int]] = field(default_factory=list)
+    # 诱饵入口名与簇下标
 
 
 def _random_name(rng: random.Random, used: Set[str]) -> str:
@@ -628,8 +630,8 @@ def _pad_cluster_sources(sources: List[str], rng: random.Random,
 
 
 def _make_decoy_clusters(clusters: List[str], rng: random.Random,
-                         used: Set[str]) -> List[Tuple[str, str]]:
-    """从**多个真实簇**拼接诱饵，返回 [(源码, 入口函数名)]。
+                         used: Set[str]) -> Tuple[List[Tuple[str, str]], Set[str]]:
+    """从**多个真实簇**拼接诱饵，返回 ([(源码, 入口函数名)], 需要的顶层名)。
 
     v2.10（A12b）：不再深拷贝单一真簇——
 
@@ -638,6 +640,9 @@ def _make_decoy_clusters(clusters: List[str], rng: random.Random,
     - 追加随机死块/循环/推导突变（诱饵永不执行，无需保语义），
       即使攻击者剥离 pad，也不再与真簇构成克隆对；
     - 入口函数名作为 stage1 trampoline 名；簇位置随机交织。
+
+    D5：返回的顶层名集合由调用方在 stage1 补充哑定义，使诱饵簇
+    可以真正 exec（“加载即报 NameError”这一判据失效）。
     """
     import copy as _copy
 
@@ -653,9 +658,10 @@ def _make_decoy_clusters(clusters: List[str], rng: random.Random,
         if items:
             pools.append(items)
     if not pools:
-        return []
+        return [], set()
 
     decoys: List[Tuple[str, str]] = []
+    needed: Set[str] = set()
     for offset in range(rng.randrange(1, 3)):
         source_count = min(len(pools), rng.choice((2, 2, 3)))
         chosen = rng.sample(pools, source_count)
@@ -701,6 +707,7 @@ def _make_decoy_clusters(clusters: List[str], rng: random.Random,
 
         _inject_pads(clone, rng, used)
         _mutate_decoy(clone, rng)
+        needed.update(mapping.values())
 
         entry = next(
             (n.name for n in clone.body
@@ -709,7 +716,7 @@ def _make_decoy_clusters(clusters: List[str], rng: random.Random,
             continue
         decoys.append(("\n\n".join(ast.unparse(item) for item in clone.body),
                        entry))
-    return decoys
+    return decoys, needed
 
 
 def _shuffle_string_table(tree: ast.Module, table: _StringTable,
@@ -864,8 +871,14 @@ def obfuscate_module(tree: ast.Module,
         tree, rng, cluster_helper, mapping.get('main', 'main'))
 
     # 诱饵：多簇拼接 + 结构扰变（真簇同样扰变，消除"带 pad"特征）
-    decoy_pairs = _make_decoy_clusters(clusters, rng, used)
+    decoy_pairs, decoy_needed = _make_decoy_clusters(clusters, rng, used)
     clusters = _pad_cluster_sources(clusters, rng, used)
+
+    # D5：为诱饵引用的顶层名补哑定义（空类）。诱饵因此可以真正被
+    # exec，不再以 NameError 暴露“不可加载”的判据。
+    for hidden_name in sorted(decoy_needed):
+        tree.body.append(ast.parse(
+            f"class {hidden_name}:\n    pass\n").body[0])
 
     # 真假簇随机交织：发射下标不再"真簇在前、诱饵连续在后"（攻击方
     # 的"下标较大者为诱饵"判据失效）
@@ -892,10 +905,13 @@ def obfuscate_module(tree: ast.Module,
                 and call.func.id == cluster_helper
                 for call in ast.walk(node))]
     base = len(clusters)
+    decoy_slots: List[Tuple[str, int]] = []
     for offset, (_src, entry) in enumerate(decoy_pairs):
+        slot = pos_of[base + offset]
+        decoy_slots.append((entry, slot))
         tramp = ast.parse(
             f"def {entry}(*_a, **_k):\n"
-            f"    {cluster_helper}({pos_of[base + offset]}, globals())\n"
+            f"    {cluster_helper}({slot}, globals())\n"
             f"    return {entry}(*_a, **_k)\n").body[0]
         at = (rng.choice(tramp_positions) + 1
               if tramp_positions else len(tree.body))
@@ -911,4 +927,5 @@ def obfuscate_module(tree: ast.Module,
         cluster_helper=cluster_helper,
         clusters=[combined[i] for i in order],
         decoy_count=len(decoy_pairs),
+        decoy_entries=decoy_slots,
     )

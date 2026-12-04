@@ -312,6 +312,20 @@ python -m obfuscator game.sb3 game_obf.py \
 - 错误机器 / 篡改许可证 → 产物 Silent Corrupt；
 - 许可证与产物绑定后，换证/换机器需重新导出。
 
+注意两点（0.15 起文档化）：
+
+- **`license.dat` 是构建期输入**。签发内容与签名会以 base64 内嵌进产物，
+  运行期只重算本机指纹派生密钥，**不再读取 / 校验该文件**。因此分发后
+  删除或修改 `license.dat` 都不影响运行，也无法用它吊销或续期；需要
+  吊销/续期必须重新签发并重新导出产物。
+- **指纹使用多路信号**：机器 ID（Windows `MachineGuid` / Linux
+  `machine-id`）+ 固定 MAC（`uuid.getnode()` 的随机兜底会被忽略）+
+  Linux DMI `product_uuid` + CPU 架构。相比只看 `machine-id`，仅伪造
+  单一信号不再等价于伪造整台机器。
+- 过期检查附带**单调时间锚点**（临时目录记录见过的最大时间，回拨
+  > 1 天即 Silent Corrupt）。锚点文件可被删除，属于提高成本的手段；
+  严格时效仍需联网校时。
+
 ### 原生编译
 
 ```bash
@@ -368,7 +382,10 @@ python -m obfuscator game.sb3 game_native/ --native \
 - 未适配的通用解包脚本（多态配方 + 随机段标识 + 结构化 blob）；
 - 未适配的运行时 dump（锁内命名空间 + `sys.exit`/`hashlib` 插桩检测 +
   退出前擦除）；
-- 篡改文件后直接运行（自校验 + Silent Corrupt）。
+- 篡改文件后直接运行（自校验 + Silent Corrupt）；
+- 保留原文件、只改内存代码后运行（内存 code object 摘要校验）；
+- 运行期追加审计钩子截获 `exec`（`sys.addaudithook` 守卫）；
+- 用“诱饵簇无法加载 / 从不执行”筛选真假簇（诱饵可加载并在启动时执行）。
 
 **不能防御（明确不承诺）**：
 

@@ -44,7 +44,7 @@ import random
 import sys
 import zlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 _DEBUG_MODULES = ('pdb', 'pydevd', 'ptvsd', 'debugpy', 'frida')
 _INJECTED_MODULES = (
@@ -70,6 +70,26 @@ _MASK64 = (1 << 64) - 1
 
 def _hash_fn(name: str):
     return getattr(hashlib, name)
+
+
+def _digest_code(code, hash_fn) -> bytes:
+    """递归摘要 code object（构建端；运行端生成同构函数）。
+
+    只覆盖 co_code / 名字表 / 参数计数，**不含 co_consts 的值**：
+    期望摘要本身就是一个常量，包含它会形成自指。
+    """
+    parts = [
+        code.co_code,
+        repr(code.co_names).encode('utf-8'),
+        repr(code.co_varnames).encode('utf-8'),
+        str(code.co_argcount).encode('ascii'),
+        str(code.co_kwonlyargcount).encode('ascii'),
+        str(getattr(code, 'co_posonlyargcount', 0)).encode('ascii'),
+    ]
+    for const in code.co_consts:
+        if hasattr(const, 'co_code'):
+            parts.append(_digest_code(const, hash_fn))
+    return hash_fn(b''.join(parts)).digest()
 
 
 def _xor(data: bytes, key: bytes) -> bytes:
@@ -237,6 +257,10 @@ class PayloadSpec:
     recipe: Recipe
     segments: Dict[str, Tuple[bytes, bytes, bytes]]  # sid_hex -> (salt, tag, ct)
     version: Tuple[int, int]
+    # 构建端完整版本号：内存代码摘要只在与构建解释器完全一致时校验，
+    # 避免不同 patch 版本的字节码差异造成误判
+    build_version: Tuple[int, int, int] = field(
+        default_factory=lambda: tuple(sys.version_info[:3]))
 
 
 def build_payload(stage1_code, cluster_sources: List[str],
@@ -378,7 +402,8 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
                   asset_dir: str = 'assets', seed=None,
                   frame_check: bool = True,
                   self_hash: bool = True,
-                  selfcheck_salt: bytes = b'') -> str:
+                  selfcheck_salt: bytes = b'',
+                  decoy_entries: Sequence[str] = ()) -> str:
     rng = random.Random(seed)
     rec = spec.recipe
     used: set = set()
@@ -462,6 +487,23 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     n_sl = name('s')
     n_tl = name('t')
     n_cl = name('c')
+    n_ag = name('a')        # 审计钩子守卫
+    n_cd = name('d')        # code object 摘要函数
+    n_cdh = name('c')       # 期望摘要
+    n_cdv = name('v')       # 构建端版本号
+    p_ev = name('p')        # 审计事件名
+    p_ar = name('p')        # 审计参数
+    p_c = name('p')         # 待摘要的 code object
+    v_cp = name('v')        # 摘要片段列表
+    v_ck = name('v')        # 摘要遍历变量
+    n_dr = name('r')        # 诱饵执行器
+    p_dn = name('p')        # 诱饵入口名参数
+    v_df = name('v')        # 诱饵函数
+    v_dn = name('v')        # 诱饵循环变量
+    v_dt = name('v')        # 诱饵线程
+    v_di = name('v')        # 诱饵簇下标
+    p_di = name('p')        # 诱饵簇下标参数
+    v_dg = name('v')        # 诱饵隔离命名空间
 
     str_sid_hex = _sid_hex(rec.str_sid)
     main_sid_hex = _sid_hex(rec.main_sid)
@@ -581,8 +623,18 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         v_tk = name('v')
         v_vv = name('v')
         v_tf = name('v')
+        v_mid = name('v')
+        v_mac = name('v')
+        v_node = name('v')
+        v_dmi = name('v')
+        v_anc = name('v')
+        v_now = name('v')
+        v_prev = name('v')
         add(f"def {n_fpf}():")
-        add(f"    {v_parts} = []")
+        # 与 license.machine_fingerprint 逐槽一致：
+        # tag / machine-id / MAC / DMI UUID / 架构（缺失槽位为空）
+        add(f"    {v_parts} = [b'fp2']")
+        add(f"    {v_mid} = b''")
         add("    try:")
         add(f"        if {n_sys}.platform == {H('win32')}:")
         add(f"            {v_rg} = {n_imp}({H('winreg')})")
@@ -590,7 +642,7 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
             f"{H(reg_path)})")
         add(f"            {v_vv}, _ = {v_rg}.QueryValueEx({v_tk}, "
             f"{H('MachineGuid')})")
-        add(f"            {v_parts}.append({v_vv}.encode('utf-8'))")
+        add(f"            {v_mid} = str({v_vv}).encode('utf-8')")
         add("        else:")
         add(f"            for {v_tk} in (" + ", ".join(
             H(p) for p in ('/etc/machine-id',
@@ -598,27 +650,67 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         add("                try:")
         add(f"                    with open({v_tk}, {H('r')}, "
             f"encoding={H('utf-8')}) as {v_tf}:")
-        add(f"                        {v_parts}.append("
-            f"{v_tf}.read().strip().encode('utf-8'))")
+        add(f"                        {v_mid} = "
+            f"{v_tf}.read().strip().encode('utf-8')")
         add("                    break")
         add("                except Exception:")
         add("                    pass")
         add("    except Exception:")
         add("        pass")
-        add(f"    if not {v_parts}:")
-        add(f"        {v_parts}.append(str("
-            f"{n_imp}({H('uuid')}).getnode()).encode('utf-8'))")
+        add(f"    {v_parts}.append({v_mid})")
+        add(f"    {v_mac} = b''")
+        add("    try:")
+        add(f"        {v_node} = {n_imp}({H('uuid')}).getnode()")
+        # 多播位置 1 表示 uuid 的随机兜底值，不稳定，视为不可用
+        add(f"        if {v_node} and not ({v_node} >> 40) & 1:")
+        add(f"            {v_mac} = ('%012x' % {v_node}).encode('ascii')")
+        add("    except Exception:")
+        add("        pass")
+        add(f"    {v_parts}.append({v_mac})")
+        add(f"    {v_dmi} = b''")
+        add("    try:")
+        add(f"        with open({H('/sys/class/dmi/id/product_uuid')}, "
+            f"{H('r')}, encoding={H('utf-8')}) as {v_tf}:")
+        add(f"            {v_dmi} = {v_tf}.read().strip().encode('utf-8')")
+        add("    except Exception:")
+        add("        pass")
+        add(f"    {v_parts}.append({v_dmi})")
         add(f"    {v_parts}.append("
             f"{n_imp}({H('platform')}).machine().encode('utf-8'))")
-        # 指纹哈希固定 sha256，与签发端 license.machine_fingerprint 一致
         add(f"    return {n_h256}(b'|'.join({v_parts})).digest()")
         add(f"{n_fpv} = {n_fpf}()")
         add(f"{n_bind} = {n_hf}({n_lpb} + {n_lsb} + {n_fpv}).digest()")
         add(f"{n_k} = bytearray({n_hf}(bytes({n_k}) + "
             f"{n_bind}).digest())")
+        # ---- 过期检查 + 单调时间锚点（D8：回拨系统时钟）----
+        # 在临时目录记录“见过的最大时间”；当前时间显著小于它即视为
+        # 回拨并 Silent Corrupt。锚点文件可删除，属提高成本而非绝对。
+        add(f"{v_now} = 0.0")
+        add("try:")
+        add(f"    {v_now} = {n_imp}({H('time')}).time()")
+        add(f"    {v_anc} = {n_os}.path.join("
+            f"{n_imp}({H('tempfile')}).gettempdir(), "
+            f"'.' + {n_h256}({n_lpb}).hexdigest()[:16])")
+        add(f"    {v_prev} = 0.0")
+        add("    try:")
+        add(f"        with open({v_anc}, {H('r')}, "
+            f"encoding={H('utf-8')}) as {v_tf}:")
+        add(f"            {v_prev} = float({v_tf}.read().strip() or 0)")
+        add("    except Exception:")
+        add("        pass")
+        add(f"    if {v_now} + 86400.0 < {v_prev}:")
+        add(f"        {n_cr}()")
+        add(f"    elif {v_now} > {v_prev}:")
+        add("        try:")
+        add(f"            with open({v_anc}, {H('w')}, "
+            f"encoding={H('utf-8')}) as {v_tf}:")
+        add(f"                {v_tf}.write(repr({v_now}))")
+        add("        except Exception:")
+        add("            pass")
+        add("except Exception:")
+        add("    pass")
         if rec.license_expires is not None:
-            add(f"if {n_imp}({H('time')}).time() > "
-                f"{rec.license_expires}:")
+            add(f"if {v_now} > {rec.license_expires}:")
             add(f"    {n_cr}()")
         add()
         for _idx in range(lic_start, len(L)):
@@ -680,6 +772,18 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     add("    except Exception:")
     add("        pass")
     add(f"    {n_dbg}()")
+    # ---- 审计钩子守卫（D1）----
+    # CPython 无法枚举/移除已注册的审计钩子，但之后每次 addaudithook
+    # 都会触发 'sys.addaudithook' 审计事件。注册自身不会触发该事件
+    # （事件在钩子加入前发出），因此只拦截“运行期新增钩子”。
+    # 启动前已装钩子的场景需要更强的边界（见文档 P0-3）。
+    add("try:")
+    add(f"    def {n_ag}({p_ev}, {p_ar}):")
+    add(f"        if {p_ev} == {H('sys.addaudithook')}:")
+    add(f"            {n_cr}()")
+    add(f"    {n_sys}.addaudithook({n_ag})")
+    add("except Exception:")
+    add("    pass")
     add(f"if {n_bad} or {n_pd}():")
     add(f"    {n_cr}()")
     add(f"if {n_sys}.version_info[:2] != {spec.version!r}:")
@@ -706,6 +810,28 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         add("    except Exception:")
         add(f"        {n_cr}()")
         add(f"{n_schk}()")
+        # ---- 内存 code object 摘要（D2）----
+        # 磁盘自校验保护的是 __file__；攻击者可以保留原文件、在内存中
+        # 执行改写版。这里对**当前帧**的 code object 递归求摘要再比对，
+        # 注入/替换语句会改变 co_code/名字表而被发现。
+        # 只在构建解释器版本完全一致时校验，避免字节码差异误伤。
+        add(f"{n_cdv} = {spec.build_version!r}")
+        add(f"{n_cdh} = b'__OBF_CODE_DIGEST__'")
+        add(f"def {n_cd}({p_c}):")
+        add(f"    {v_cp} = [{p_c}.co_code,")
+        add(f"        repr({p_c}.co_names).encode(),")
+        add(f"        repr({p_c}.co_varnames).encode(),")
+        add(f"        str({p_c}.co_argcount).encode(),")
+        add(f"        str({p_c}.co_kwonlyargcount).encode(),")
+        add(f"        str(getattr({p_c}, "
+            f"{H('co_posonlyargcount')}, 0)).encode()]")
+        add(f"    for {v_ck} in {p_c}.co_consts:")
+        add(f"        if hasattr({v_ck}, {H('co_code')}):")
+        add(f"            {v_cp}.append({n_cd}({v_ck}))")
+        add(f"    return {n_hf}(b''.join({v_cp})).digest()")
+        add(f"if {n_sys}.version_info[:3] == {n_cdv} and "
+            f"{n_cd}({n_sys}._getframe(0).f_code) != {n_cdh}:")
+        add(f"    {n_cr}()")
     add()
 
     # ---- 分段表：单一二进制 blob ----
@@ -791,6 +917,7 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     v_k2 = name('v')
     v_ks = name('v')
     v_pl = name('v')
+    v_tb = name('v')        # 分段表快照（D9：避免退出擦除竞争）
     add(f"def {n_dec}({p_sid}, {p_prev}):")
     add(f"    nonlocal {n_cf}")
     add(f"    if {n_bad}:")
@@ -809,24 +936,27 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     add(f"    {v_sid2} = {p_sid}.encode({H('ascii')})")
     add(f"    {n_i} = 0")
     add(f"    {v_pt} = b''")
-    add(f"    while {n_i} < len({n_tbl}):")
-    add(f"        {n_sn} = {n_tbl}[{n_i}]")
+    # D9：取分段表快照再遍历。bytes 不可变，退出擦除把 n_tbl 置空不会
+    # 影响正在进行的查找，避免游戏线程与 finally 竞争抛 IndexError。
+    add(f"    {v_tb} = {n_tbl}")
+    add(f"    while {n_i} < len({v_tb}):")
+    add(f"        {n_sn} = {v_tb}[{n_i}]")
     add(f"        {n_i} += 1")
-    add(f"        {v_stored} = {n_tbl}[{n_i}:{n_i} + {n_sn}]")
+    add(f"        {v_stored} = {v_tb}[{n_i}:{n_i} + {n_sn}]")
     add(f"        {n_i} += {n_sn}")
-    add(f"        {n_sl} = {n_tbl}[{n_i}]")
+    add(f"        {n_sl} = {v_tb}[{n_i}]")
     add(f"        {n_i} += 1")
-    add(f"        {v_sa} = {n_tbl}[{n_i}:{n_i} + {n_sl}]")
+    add(f"        {v_sa} = {v_tb}[{n_i}:{n_i} + {n_sl}]")
     add(f"        {n_i} += {n_sl}")
-    add(f"        {n_tl} = {n_tbl}[{n_i}]")
+    add(f"        {n_tl} = {v_tb}[{n_i}]")
     add(f"        {n_i} += 1")
-    add(f"        {v_tg} = {n_tbl}[{n_i}:{n_i} + {n_tl}]")
+    add(f"        {v_tg} = {v_tb}[{n_i}:{n_i} + {n_tl}]")
     add(f"        {n_i} += {n_tl}")
     add(f"        {n_cl} = int.from_bytes("
-        f"{n_tbl}[{n_i}:{n_i} + 4], {H('big')})")
+        f"{v_tb}[{n_i}:{n_i} + 4], {H('big')})")
     add(f"        {n_i} += 4")
     add(f"        if {v_stored} == {v_sid2}:")
-    add(f"            {v_pt} = {n_tbl}[{n_i}:{n_i} + {n_cl}]")
+    add(f"            {v_pt} = {v_tb}[{n_i}:{n_i} + {n_cl}]")
     add("            break")
     add(f"        {n_i} += {n_cl}")
     add(f"    {v_ct} = getattr({n_bin}, {H(dec_attr)})"
@@ -995,6 +1125,29 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     add(f"{n_boot}()")
     add(f"{n_ns}[{H(cluster_helper)}] = {n_clh}")
     add(f"{n_ns}[{H(asset_helper)}] = {n_alh}")
+    # ---- D5：启动时真正执行诱饵簇（动态可达性判据失效）----
+    # 诱饵在**隔离的命名空间副本**里 exec 并调用：既让“从不执行”判据
+    # 失效，又不会让随机突变的诱饵代码污染主程序命名空间。
+    # 全程在守护线程里进行，异常一律吞掉。
+    if decoy_entries:
+        add(f"def {n_dr}({p_dn}, {p_di}):")
+        add("    try:")
+        add(f"        {v_dg} = dict({n_ns})")
+        add(f"        {n_clh}({p_di}, {v_dg})")
+        add(f"        {v_df} = {v_dg}.get({p_dn})")
+        add(f"        if {v_df} is not None:")
+        add(f"            {v_df}()")
+        add("    except Exception:")
+        add("        pass")
+        add(f"for {v_dn}, {v_di} in ("
+            f"{', '.join(repr(tuple(item)) for item in decoy_entries)},):")
+        add("    try:")
+        add(f"        {v_dt} = {n_thr}.Thread(target={n_dr}, "
+            f"args=({v_dn}, {v_di}))")
+        add(f"        {v_dt}.daemon = True")
+        add(f"        {v_dt}.start()")
+        add("    except Exception:")
+        add("        pass")
     add()
 
     # ---- 资产：内嵌虚拟 FS / 外部目录 ----
@@ -1107,8 +1260,11 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     # 表都是入口函数的局部（闭包）变量，不是模块属性。
     entry_name = name('e')
     if self_hash:
-        # 占位行同样带 #obf-ichk：生成端与运行端都把它排除出哈希
-        L.insert(ph_index, "__PH_LINE__  #obf-ichk")
+        # 占位行同样带 #obf-ichk：生成端与运行端都把它排除出哈希。
+        # 占位必须是 bytes 字面量：回填时保持常量类型/条数不变，
+        # 否则 co_consts 的去重顺序会变，进而改变 LOAD_CONST 下标与
+        # co_code，使内存摘要失效。
+        L.insert(ph_index, f"{n_ph} = b'__PH_PLACEHOLDER__'  #obf-ichk")
     body: List[str] = [f"def {entry_name}():"]
     for line in L:
         body.append(("    " + line) if line else "")
@@ -1120,19 +1276,27 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     body.append("finally:")
     body.append(f"    del {entry_name}")
 
-    # ---- ph：全部源码（除本行）+ binding 盐参与 n_schk 哈希 ----
+    # ---- ph / 内存摘要：全部源码（除本行）+ binding 盐参与 n_schk 哈希 ----
     # 生成端与运行端以相同规则过滤 #obf-ichk 行后求哈希；盐值
-    # （许可证 binding，含机器指纹）只用于生成端计算 ph，不写入文件
+    # （许可证 binding，含机器指纹）只用于生成端计算 ph，不写入文件。
+    source = "\n".join(body) + "\n"
     if self_hash:
+        # 先用占位摘要编译一次，回填入口 code object 的递归摘要。
+        # 回填只换常量值，co_code / co_names 不变，摘要仍然成立。
+        module_code = compile(source, '<obf-loader>', 'exec')
+        entry_code = next(
+            const for const in module_code.co_consts
+            if getattr(const, 'co_name', '') == entry_name)
+        code_digest = _digest_code(entry_code, _hash_fn(rec.hash_name))
+        source = source.replace("b'__OBF_CODE_DIGEST__'", repr(code_digest))
         filtered = '\n'.join(
-            x for x in body if '#obf-ichk' not in x) + '\n'
+            x for x in source.split('\n') if '#obf-ichk' not in x)
         ph = _hash_fn(rec.hash_name)(
             filtered.encode('utf-8') + selfcheck_salt).digest()
-        for index, line in enumerate(body):
-            if '__PH_LINE__' in line:
-                body[index] = f"    {n_ph} = {ph!r}  #obf-ichk"
-                break
-    return "\n".join(body) + "\n"
+        source = source.replace(
+            f"{n_ph} = b'__PH_PLACEHOLDER__'  #obf-ichk",
+            f"{n_ph} = {ph!r}  #obf-ichk")
+    return source
 
 
 def compile_module(tree, seed=None):

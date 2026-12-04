@@ -556,11 +556,24 @@ def _dispatch(converter, args):
         seed = None
         if '--seed' in args:
             index = args.index('--seed')
-            if index + 1 < len(args):
+            if index + 1 >= len(args):
+                print("--seed 需要一个整数参数", file=sys.stderr)
+                sys.exit(2)
+            try:
                 seed = int(args[index + 1])
-                del args[index:index + 2]
+            except ValueError:
+                print("--seed 需要一个整数参数", file=sys.stderr)
+                sys.exit(2)
+            del args[index:index + 2]
         args = [item for item in args if item not in (
             '--no-embed-assets', '--no-fold')]
+        unknown = [item for item in args if item.startswith('--')]
+        if unknown:
+            print(f"未知参数: {' '.join(unknown)}", file=sys.stderr)
+            print("sb3obf 仅支持: --no-embed-assets / --no-fold / --seed N；"
+                  "许可证与 --native 请改用 "
+                  "python -m obfuscator.cli ...", file=sys.stderr)
+            sys.exit(2)
         if not args:
             print("用法: python converter.py sb3obf <input.sb3> [output.py] "
                   "[--no-embed-assets] [--no-fold] [--seed N]")
