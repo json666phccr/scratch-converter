@@ -764,10 +764,10 @@ Tier 1+Tier 2 能给到的是“**未适配脚本失效 + 适配成本显著上�
 |---|---|---|
 | D1 审计钩子截获 `exec` | 入口注册 `sys.addaudithook` 守卫，运行期新增钩子即 Silent Corrupt；启动前已装钩子的场景仍不可检测 | `payload.py` 审计守卫段 |
 | D2 自校验只绑定磁盘文件 | 新增**内存 code object 递归摘要**（`co_code`/名字表/参数计数），比对当前帧代码；仅在与构建解释器 patch 版本一致时校验，避免字节码差异误伤 | `payload.py` `_digest_code` + 加载器 |
-| D3 防御与解密可分离 | 纯 Python 无根治；文档重申边界（见 §16.5） | 本文件 |
-| D4 native 仅编译 loader | 本轮不改（把 stage1/簇逐个编译为 `.so` 属结构性改造，成本与文件数显著上升） | — |
+| D3 防御与解密可分离 | 防御状态（`n_bad`/探针/版本/磁盘自校验/内存摘要）由 `_okv` 汇总后**参与根密钥最终化**：无许可证时 `K = H(kroot + _okv)`；有许可证时 `K' = H(H(kroot + _okv) + n_bind)`（与构建端同序）。删掉检查不再只是“少破坏一次”，而是直接得到错误密钥；只有标签/许可证过期等运行期失败仍走 `_cr`。纯 Python 仍可整体重实现，边界见 §16.5 | `payload.py` `defense_bind` + `_okv` |
+| D4 native 仅编译 loader | stage1 + 簇里的真实 `main` 拼成单模块 `game.pyx`，与 loader 一起 Cython 编译（stage1 已含全部函数/类，簇是加密副本；诱饵簇不参与编译）。loader 导入 `game` 后注入 Vault/模块命名空间/`ASSETS_DIR`/`__name__` 并调用 `main`。分发物为 `core`+`game` 两个扩展，不再含 stage1/簇字节码；构建时间与体积显著上升 | `native.py` + `payload.py` native 分支 |
 | D5 诱饵不可加载/不执行 | 为诱饵引用的顶层名补空类哑定义；启动后在守护线程里执行每个诱饵跳板（异常吞掉），两个筛选判据同时失效 | `ast_obf.py` + `payload.py` |
-| D6 字符串库可整表枚举 | 未改（需逐调用点令牌，属调用侧改造） | — |
+| D6 字符串库可整表枚举 | 字符串引用改为逐调用点 `(idx, token)`；密文密钥流种子为 `kroot+idx+token`，同一字符串在 N 个调用点产生 N 份独立密文。拿到表密文后无法用一条循环/一把密钥全量导出 | `ast_obf.py` + `payload.py` + Vault |
 | D7 指纹单路可伪造 | 指纹改为**多路固定槽位**：机器 ID + 固定 MAC（忽略随机兜底）+ DMI `product_uuid` + 架构；签发端与运行端逐槽一致 | `license.py` + `payload.py` |
 | D8 回拨时钟延长有效期 | 增加单调时间锚点（临时目录记录最大时间，回拨 > 1 天即腐蚀），作为提高成本手段 | `payload.py` 许可证段 |
 | D9 擦除与游戏线程竞争 | `_dec` 遍历前取分段表**局部快照**（bytes 不可变），擦除不再导致 `IndexError` | `payload.py` `_dec` |
@@ -781,8 +781,30 @@ Tier 1+Tier 2 能给到的是“**未适配脚本失效 + 适配成本显著上�
 - **内存代码摘要的覆盖范围**：只覆盖 `co_code`/名字表，不含常量值
   （期望摘要本身是常量，包含会自指）。改写常量仍需磁盘自校验兜底。
 - **原生产物**：native 模式关闭磁盘自校验与内存摘要（`self_hash=False`），
-  这两项只对纯 Python 产物生效；D4 的 stage1/簇编译未做。
-- **字符串表逐条密钥 / 调用点令牌**（D6）：未实现。
+  这两项只对纯 Python 产物生效；但 stage1/簇已编译进 `game` 扩展，
+  字节码级反编译面随之消失。`game.pyx` 使用 `binding=True` 是因为运行时
+  装饰器会给函数写 `__name__`/`scratch_meta` 属性，Cython 的
+  `binding=False` 会把函数变成属性不可写的 builtin。
+- **native 的字符串表注入窗口**：`game` 模块顶层常量会在 `import` 时
+  立即求值字符串表，loader 只能先把 Vault 临时挂到 `builtins`，导入后
+  立刻移入 `game.__dict__` 并删除 builtins 属性；该窗口内同进程代码
+  可看到该随机名属性。
+- **native 的 Vault 调用方白名单关闭**（`frame_check=False`）：Cython
+  帧语义不同，且 C 层攻击本就绕过此守卫；native 下字符串表仍可经
+  Python 对象反射/GC 枚举，保密依赖“每条调用点独立密钥”抬高成本。
+- **D6 的残余**：调用点 `(idx, token)` 必须出现在 stage1/簇里，攻击者
+  在解密后仍可拿到 Vault 的键映射并逐项调用（纯 Python 下受调用方
+  code object 白名单限制，native 下无此限制）；D6 的目标是阻止
+  “拿到表密文后一把密钥全量解密”，不是阻止进程内观察。
+- **审计钩子的调用成本**：守卫会在每个审计事件（包含 Vault 每次
+  `sys._getframe` 产生的 `sys._getframe` 事件）上被调用，因此事件名
+  必须在钩子外预构造；否则热路径每次都要造字符串。测试若用后台线程
+  高频 `gc.get_objects()` 轮询，则需注意 CPython 3.11 的已知竞争：
+  `gc.get_objects()` 会给另一线程“由生成器构建中的 tuple”增加引用，
+  使 `PyTuple_SetItem` 的 refcount 检查抛
+  `SystemError(tupleobject.c)`——这与混淆器无关，测试探针应在启动
+  轮询线程前预导入 pygame（首次导入 `pkg_resources/typing` 最容易
+  触发）。
 
 ### 复核方式
 

@@ -28,7 +28,13 @@ v2.4 追加（对抗"表达式形状解析器"——解析 `fromhex/getattr/deco
 - **builtins 完整性探针**：exec/compile/__import__/marshal.loads
   被 Python 层替换即 Silent Corrupt；
 - **函数簇懒加载**：类与 main 入末簇；
-- **虚拟资产文件系统** + 字符串表 tuple 化。
+- **虚拟资产文件系统** + 字符串表 tuple 化；
+- **D3 防御状态参与密钥派生**：探针/版本/自校验/内存摘要汇总为
+  `_okv()` 字节串，参与根密钥最终化，删除检查即密钥错误；
+- **D4 native 全量编译**：stage1 与簇里的真实 main 拼成 game 扩展，
+  加载器导入后注入 Vault/命名空间；
+- **D6 逐调用点令牌**：字符串引用为 `(idx, token)`，每个调用点独立
+  派生密钥流，同一字符串多处出现即多份密文。
 """
 
 from __future__ import annotations
@@ -114,7 +120,6 @@ class Recipe:
     flip_xor: int           # 翻转异或值
     corrupt_idx: int        # Silent Corrupt 翻转的字节下标
     corrupt_xor: int        # Silent Corrupt 异或值
-    str_ks_order: int       # 字符串条目 seed 拼接形态 0..3
     table_form: int         # 分段表形态 0=字典 / 1=行列表
     fragments: List[int]    # 8 个片段的实际值
     derived: List[Tuple[int, int, int, int, int, int]]
@@ -188,12 +193,6 @@ class Recipe:
     def prev_digest(self, plain: bytes) -> bytes:
         return _hash_fn(self.hash_name)(plain).digest()
 
-    def chain_digest(self, raw: bytes) -> bytes:
-        return _hash_fn(self.ks_hash_name)(raw).digest()
-
-    def str_key(self, kroot: bytes) -> bytes:
-        return self.derive_key(kroot, self.str_sid.encode())
-
 
 def make_recipe(rng: random.Random, cluster_count: int,
                 asset_names: List[str]) -> Recipe:
@@ -241,7 +240,6 @@ def make_recipe(rng: random.Random, cluster_count: int,
         flip_xor=rng.choice(_FLIP_XORS),
         corrupt_idx=rng.randrange(32),
         corrupt_xor=rng.choice(_FLIP_XORS),
-        str_ks_order=rng.randrange(4),
         table_form=rng.randrange(2),
         fragments=fragments,
         derived=derived,
@@ -266,11 +264,18 @@ class PayloadSpec:
 def build_payload(stage1_code, cluster_sources: List[str],
                   str_entries: List[str], assets: Dict[str, bytes],
                   seed=None,
-                  license: Optional[Tuple[bytes, bytes, bytes]] = None
-                  ) -> PayloadSpec:
+                  license: Optional[Tuple[bytes, bytes, bytes]] = None,
+                  tokens: Optional[Sequence[Tuple[int, int]]] = None,
+                  native: bool = False) -> PayloadSpec:
     rng = random.Random(seed)
     recipe = make_recipe(rng, len(cluster_sources), sorted(assets))
     kroot = recipe.kroot()
+    # D3：防御状态参与根密钥派生。构建端假定运行环境健康（b'1'）；
+    # 运行端由 _okv 汇总探针/版本/自校验/内存摘要，任一失败即得到不同
+    # 的绑定字节，后续所有段解密自然失败——防御不再是可删掉的独立语句。
+    defense_bind = _hash_fn(recipe.hash_name)(
+        b'ok|' + bytes(sys.version_info[:2]) + b'1').digest()
+    kroot = _hash_fn(recipe.hash_name)(kroot + defense_bind).digest()
 
     if license is not None:
         # Tier 2 许可证绑定：binding = H(payload || sig || machine_fp)
@@ -309,24 +314,33 @@ def build_payload(stage1_code, cluster_sources: List[str],
         segments[sid.encode().hex()] = (salt, tag, ciphertext)
         return recipe.prev_digest(plain)
 
-    # 链条：K_root -> str -> main -> {簇, 资产}
-    # 字符串表用自定义长度前缀格式，不经过 marshal（F-21：包装
-    # marshal.loads 不再能看到 list[1140] 的串表密文）。
-    str_plain = _pack_entries(_encode_chain(
-        recipe, str_entries, recipe.str_key(kroot)))
+    # 字符串表：逐调用点 (idx, token) 独立派生密钥流。同一字符串在
+    # 不同调用点产生不同密文，找到表密文后也无法用一把密钥循环解出。
+    # 格式不走 marshal（F-21：包装 marshal.loads 看不到串表密文）。
+    if tokens is None:
+        tokens = [(index, 0) for index in range(len(str_entries))]
+    str_plain = _pack_entries(
+        _encode_tokens(recipe, str_entries, tokens, kroot), tokens)
     digest_str = encrypt(recipe.str_sid, str_plain, kroot)
-    digest_main = encrypt(recipe.main_sid,
-                          marshal.dumps({'c': stage1_code}), digest_str)
 
-    for index, source in enumerate(cluster_sources):
-        code = compile(source, f"<{rng.randrange(16 ** 12):012x}>",
-                       'exec', dont_inherit=True)
-        encrypt(recipe.cluster_sids[index], marshal.dumps(code), digest_main)
+    if native:
+        # D4：stage1 与真簇会被 Cython 编译进 game 扩展，不再以
+        # marshal 字节码形式分发；资产链从字符串表段继续。
+        asset_prev = digest_str
+    else:
+        digest_main = encrypt(
+            recipe.main_sid, marshal.dumps({'c': stage1_code}), digest_str)
+        for index, source in enumerate(cluster_sources):
+            code = compile(source, f"<{rng.randrange(16 ** 12):012x}>",
+                           'exec', dont_inherit=True)
+            encrypt(recipe.cluster_sids[index],
+                    marshal.dumps(code), digest_main)
+        # 诱饵簇已在 ast_obf 阶段与真簇随机交织（v2.8/A12），此处按
+        # 统一簇序加密——加载器只按下标取段，不区分真假。
+        asset_prev = digest_main
 
-    # 诱饵簇已在 ast_obf 阶段与真簇随机交织（v2.8/A12），此处按统一
-    # 簇序加密——加载器只按下标取段，不区分真假。
     for name, data in assets.items():
-        encrypt(recipe.asset_sids[name], data, digest_main)
+        encrypt(recipe.asset_sids[name], data, asset_prev)
 
     return PayloadSpec(
         recipe=recipe,
@@ -335,31 +349,29 @@ def build_payload(stage1_code, cluster_sources: List[str],
     )
 
 
-def _encode_chain(recipe: Recipe, str_entries: List[str],
-                  str_key: bytes) -> List[bytes]:
-    """链式字符串表：条目密钥依赖前一条明文摘要，seed 拼接形态随配方。"""
-    chain = b''
+def _encode_tokens(recipe: Recipe, str_entries: List[str],
+                   tokens: Sequence[Tuple[int, int]], root: bytes
+                   ) -> List[bytes]:
+    """D6：每个调用点独立派生密钥流，同一字符串多次出现即多份密文。"""
     entry_cts = []
-    for entry in str_entries:
-        raw = entry.encode('utf-8')
-        order = recipe.str_ks_order
-        if order == 0:
-            seed = str_key + chain
-        elif order == 1:
-            seed = chain + str_key
-        elif order == 2:
-            seed = str_key + chain + str_key
-        else:
-            seed = chain + str_key + chain
+    for index, token in tokens:
+        raw = str_entries[index].encode('utf-8')
+        seed = (root + index.to_bytes(4, 'big')
+                + token.to_bytes(4, 'big'))
         entry_cts.append(_xor(raw, recipe.keystream(seed, len(raw))))
-        chain = recipe.chain_digest(raw)
     return entry_cts
 
 
-def _pack_entries(entries: List[bytes]) -> bytes:
-    """字符串表专用二进制格式：[4B count] + N * ([4B len][bytes])。"""
+def _pack_entries(entries: List[bytes],
+                  tokens: Sequence[Tuple[int, int]]) -> bytes:
+    """字符串表二进制格式（逐调用点）:
+
+    [4B count] + N * ([4B idx][4B token][4B len][bytes])
+    """
     out = bytearray(len(entries).to_bytes(4, 'big'))
-    for entry in entries:
+    for (index, token), entry in zip(tokens, entries):
+        out += index.to_bytes(4, 'big')
+        out += token.to_bytes(4, 'big')
         out += len(entry).to_bytes(4, 'big')
         out += entry
     return bytes(out)
@@ -403,7 +415,8 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
                   frame_check: bool = True,
                   self_hash: bool = True,
                   selfcheck_salt: bytes = b'',
-                  decoy_entries: Sequence[str] = ()) -> str:
+                  decoy_entries: Sequence[str] = (),
+                  native: bool = False) -> str:
     rng = random.Random(seed)
     rec = spec.recipe
     used: set = set()
@@ -488,9 +501,17 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     n_tl = name('t')
     n_cl = name('c')
     n_ag = name('a')        # 审计钩子守卫
+    n_ae = name('s')        # 审计事件名（循环外预构造）
     n_cd = name('d')        # code object 摘要函数
     n_cdh = name('c')       # 期望摘要
     n_cdv = name('v')       # 构建端版本号
+    n_ckd = name('c')       # 内存摘要布尔校验
+    n_okv = name('o')       # 防御状态绑定字节
+    v_ok = name('v')        # 健康状态累积变量
+    n_noop = name('n')      # native game 簇跳板占位
+    n_gm = name('g')        # native game 扩展模块
+    v_gf = name('v')        # game.__file__
+    v_gd = name('v')        # game 扩展所在目录
     p_ev = name('p')        # 审计事件名
     p_ar = name('p')        # 审计参数
     p_c = name('p')         # 待摘要的 code object
@@ -520,10 +541,12 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     n_vm = name('m')
 
     def H(value: str) -> str:
+        # join 直接吃生成器，不再经 tuple()：既少一次中间容器分配，
+        # 也避免 GC 轮询线程下 CPython 3.11 的 tuple 构建竞争。
         codes = ", ".join(str(byte ^ 0x5A)
                           for byte in value.encode('utf-8'))
-        return (f"''.join(map(chr, tuple(x ^ 0x5A ^ {n_vm} "
-                f"for x in ({codes},))))")
+        return (f"''.join(chr(x ^ 0x5A ^ {n_vm}) "
+                f"for x in ({codes},))")
 
     L: List[str] = []
 
@@ -606,6 +629,22 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     emit_blob(n_fb, frag_b85, 24)
     add(f"{n_k} = bytearray({n_hf}("
         f"bytes(64) if {n_bad} else {n_fb}).digest())")
+    # _cr/_dbg 必须先于许可证块定义（过期/时钟回拨检查会调用 _cr）。
+    dbg_msg = 'obfuscator: integrity/license binding failure'
+    add(f"def {n_dbg}():")
+    add("    try:")
+    add(f"        if {n_os}.environ.get({H('SCRATCH_OBF_DEBUG')}):")
+    add(f"            print({H(dbg_msg)}, file={n_sys}.stderr)")
+    add("    except Exception:")
+    add("        pass")
+    add(f"def {n_cr}():")
+    add(f"    nonlocal {n_cf}")
+    add(f"    {n_cf} = True")
+    add("    try:")
+    add(f"        {n_k}[{rec.corrupt_idx}] ^= 0x{rec.corrupt_xor:X}")
+    add("    except Exception:")
+    add("        pass")
+    add(f"    {n_dbg}()")
     add()
 
     # ---- 许可证绑定（Tier 2）：fp 参与主密钥派生 ----
@@ -679,9 +718,9 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
             f"{n_imp}({H('platform')}).machine().encode('utf-8'))")
         add(f"    return {n_h256}(b'|'.join({v_parts})).digest()")
         add(f"{n_fpv} = {n_fpf}()")
+        # n_bind 只作为密钥最终化的一项；真正叠加在 _okv 汇总之后，
+        # 这样许可证失败与防御失败走同一条“密钥错误”路径。
         add(f"{n_bind} = {n_hf}({n_lpb} + {n_lsb} + {n_fpv}).digest()")
-        add(f"{n_k} = bytearray({n_hf}(bytes({n_k}) + "
-            f"{n_bind}).digest())")
         # ---- 过期检查 + 单调时间锚点（D8：回拨系统时钟）----
         # 在临时目录记录“见过的最大时间”；当前时间显著小于它即视为
         # 回拨并 Silent Corrupt。锚点文件可删除，属提高成本而非绝对。
@@ -757,44 +796,28 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         f"type(getattr({n_bi}, {H('len')})):")
     add("            return True")
     add("    return False")
-    dbg_msg = 'obfuscator: integrity/license binding failure'
-    add(f"def {n_dbg}():")
-    add("    try:")
-    add(f"        if {n_os}.environ.get({H('SCRATCH_OBF_DEBUG')}):")
-    add(f"            print({H(dbg_msg)}, file={n_sys}.stderr)")
-    add("    except Exception:")
-    add("        pass")
-    add(f"def {n_cr}():")
-    add(f"    nonlocal {n_cf}")
-    add(f"    {n_cf} = True")
-    add("    try:")
-    add(f"        {n_k}[{rec.corrupt_idx}] ^= 0x{rec.corrupt_xor:X}")
-    add("    except Exception:")
-    add("        pass")
-    add(f"    {n_dbg}()")
     # ---- 审计钩子守卫（D1）----
     # CPython 无法枚举/移除已注册的审计钩子，但之后每次 addaudithook
     # 都会触发 'sys.addaudithook' 审计事件。注册自身不会触发该事件
     # （事件在钩子加入前发出），因此只拦截“运行期新增钩子”。
     # 启动前已装钩子的场景需要更强的边界（见文档 P0-3）。
+    # 事件名在钩子外预构造：钩子会被 sys._getframe 等高频事件反复调用，
+    # 每次用 H() 造字符串会产生 tuple(generator)，既慢又会撞上 CPython
+    # 在 GC 轮询下的 tuple 构建竞争。
+    add(f"{n_ae} = {H('sys.addaudithook')}")
     add("try:")
     add(f"    def {n_ag}({p_ev}, {p_ar}):")
-    add(f"        if {p_ev} == {H('sys.addaudithook')}:")
+    add(f"        if {p_ev} == {n_ae}:")
     add(f"            {n_cr}()")
     add(f"    {n_sys}.addaudithook({n_ag})")
     add("except Exception:")
     add("    pass")
-    add(f"if {n_bad} or {n_pd}():")
-    add(f"    {n_cr}()")
-    add(f"if {n_sys}.version_info[:2] != {spec.version!r}:")
-    add(f"    {n_cr}()")
-    add()
-
     # ---- 源码完整性自校验（覆盖到 EOF，哈希与许可证 binding 耦合）----
     # ph 行之外的**全部**源码参与哈希；且哈希输入追加 n_bind：
     # 许可证产物下 n_bind 含机器指纹（不在分发物中），攻击者无法重算 ph
     # ——追加/删行/改行即 Silent Corrupt，重算哈希在无 fp 时不可行。
     # 无许可证产物 n_bind = b''（Tier 1 边界：可重算，如实文档化）。
+    # D3：校验不再自行调用 _cr，而是返回布尔值，由 _okv 汇总进密钥派生。
     if self_hash:
         add(f"def {n_schk}():")
         add("    try:")
@@ -804,15 +827,13 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
             f".replace('\\r', '\\n')")
         add(f"        {n_tx} = '\\n'.join(x for x in {n_tx}.split('\\n') "
             f"if {H('#obf-ichk')} not in x)")
-        add(f"        if {n_hf}({n_tx}.encode({H('utf-8')}) + {n_bind})"
-            f".digest() != {n_ph}:")
-        add(f"            {n_cr}()")
+        add(f"        return {n_hf}({n_tx}.encode({H('utf-8')}) + {n_bind})"
+            f".digest() == {n_ph}")
         add("    except Exception:")
-        add(f"        {n_cr}()")
-        add(f"{n_schk}()")
+        add("        return False")
         # ---- 内存 code object 摘要（D2）----
         # 磁盘自校验保护的是 __file__；攻击者可以保留原文件、在内存中
-        # 执行改写版。这里对**当前帧**的 code object 递归求摘要再比对，
+        # 执行改写版。这里对**入口函数**的 code object 递归求摘要再比对，
         # 注入/替换语句会改变 co_code/名字表而被发现。
         # 只在构建解释器版本完全一致时校验，避免字节码差异误伤。
         add(f"{n_cdv} = {spec.build_version!r}")
@@ -829,9 +850,33 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         add(f"        if hasattr({v_ck}, {H('co_code')}):")
         add(f"            {v_cp}.append({n_cd}({v_ck}))")
         add(f"    return {n_hf}(b''.join({v_cp})).digest()")
-        add(f"if {n_sys}.version_info[:3] == {n_cdv} and "
-            f"{n_cd}({n_sys}._getframe(0).f_code) != {n_cdh}:")
-        add(f"    {n_cr}()")
+        add(f"def {n_ckd}({p_c}):")
+        add(f"    if {n_sys}.version_info[:3] != {n_cdv}:")
+        add("        return True")
+        add(f"    return {n_cd}({p_c}) == {n_cdh}")
+
+    # ---- D3：防御状态绑定进根密钥 ----
+    # 探针、版本、磁盘自校验、内存摘要全部汇总成一个字节串再参与密钥
+    # 最终化。任一失败 -> 绑定字节不同 -> 所有段解密失败。删除这些
+    # 检查不再等于“跳过破坏”，而是等于“密钥错误”。
+    add(f"def {n_okv}({p_c}):")
+    add(f"    {v_ok} = (not {n_bad}) and (not {n_cf})")
+    add(f"    {v_ok} = {v_ok} and "
+        f"{n_sys}.version_info[:2] == {spec.version!r}")
+    add(f"    {v_ok} = {v_ok} and not {n_pd}()")
+    if self_hash:
+        add(f"    {v_ok} = {v_ok} and {n_schk}() and {n_ckd}({p_c})")
+    add(f"    return {n_hf}(b'ok|' + bytes({n_sys}.version_info[:2]) + "
+        f"(b'1' if {v_ok} else b'0')).digest()")
+    # native 下无内存摘要检查，也不依赖 Python 帧（Cython 语义不同）
+    ok_arg = (f"{n_sys}._getframe(0).f_code" if self_hash else "None")
+    if rec.license_payload_b64 is not None:
+        # 与 build_payload 同序：先叠 defense_bind，再叠许可证 binding
+        add(f"{n_k} = bytearray({n_hf}({n_hf}(bytes({n_k}) + "
+            f"{n_okv}({ok_arg})).digest() + {n_bind}).digest())")
+    else:
+        add(f"{n_k} = bytearray({n_hf}(bytes({n_k}) + "
+            f"{n_okv}({ok_arg})).digest())")
     add()
 
     # ---- 分段表：单一二进制 blob ----
@@ -983,11 +1028,15 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     # dec 的调用方身份白名单成员之一。把全部解密调用收进已知函数后，
     # 攻击者从自己的代码调用 dec 一律被拒（身份而非名字）。
     v_raw = name('v')
-    v_prev = name('v')
     v_ect = name('v')
     v_cnt = name('v')
     v_ln = name('v')
     v_ix = name('v')
+    v_sidx = name('s')      # 字符串条目索引（D6）
+    v_stok = name('s')      # 字符串调用点令牌（D6）
+    v_sd = name('s')        # 单条目密钥流种子
+    v_bo = name('s')        # 预取的字节序字符串（热循环内不再构造）
+    v_kb = name('b')        # 根密钥 bytes 快照（热循环内复用）
     kroot_expr = f"bytes({n_k})"
     str_sid_lit = repr(str_sid_hex)
     adir = (asset_dir + '_v') if embed_assets else asset_dir
@@ -1006,20 +1055,19 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     # 抓到。F-17/F-18：__getitem__ 只接受已登记的 code object 调用，
     # 外部（含 C 层 hook 拿到 Vault 后）调用返回空串。
     add(f"class {n_vault}:")
-    add("    __slots__ = ('b', 'o', 'k', 'a')")
+    add("    __slots__ = ('b', 'm', 'k', 'a')")
     add("    def __init__(self, key):")
     add("        self.b = bytearray()")
-    add("        self.o = []")
+    add("        self.m = {}")
     add("        self.k = bytes(key)")
     add("        self.a = set()")
-    add("    def add(self, raw):")
+    add("    def add(self, raw, idx, token):")
     add("        enc = bytes(c ^ self.k[i % len(self.k)]")
     add("                    for i, c in enumerate(raw))")
-    add("        self.o.append((len(self.b), len(raw)))")
+    add("        self.m[(idx, token)] = (len(self.b), len(raw))")
     add("        self.b += enc")
     add("    def finish(self):")
     add("        self.b = bytes(self.b)")
-    add("        self.o = tuple(self.o)")
     add("    def allow_tree(self, code):")
     add("        stack = [code]")
     add("        while stack:")
@@ -1030,52 +1078,35 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
     add("            for k in c.co_consts:")
     add("                if hasattr(k, 'co_code'):")
     add("                    stack.append(k)")
-    add("    def __getitem__(self, idx):")
+    add("    def __getitem__(self, key):")
     # native 下 Cython 帧语义不同，且 C 层攻击本就绕过此守卫；
     # 纯 Python 保留调用方 code object 白名单（F-17 外部调用阻断）。
     if frame_check:
         add(f"        fr = {n_sys}._getframe(1)")
         add("        if fr is None or fr.f_code not in self.a:")
         add("            return ''")
-    add("        start, n = self.o[idx]")
+    add("        start, n = self.m[key]")
     add("        data = self.b[start:start + n]")
     add("        return bytes(c ^ self.k[i % len(self.k)]")
     add("                     for i, c in enumerate(data)).decode('utf-8')")
     add("    def __len__(self):")
-    add("        return len(self.o)")
+    add("        return len(self.m)")
     add("    def corrupt(self):")
     add("        self.b = b''")
     add("        self.k = b'X'")
     add()
+    if native:
+        # game 模块里的 trampoline 在真实定义覆盖前可能被模块级常量表
+        # 捕获；指向空实现后它们会继续调用同名的真实函数。
+        add(f"def {n_noop}(*_a, **_k):")
+        add("    return None")
+        add()
     add(f"def {n_boot}():")
     add(f"    nonlocal {n_L}, {n_sk}, {n_sp}, {n_pd2}, {n_ns}, "
         f"{n_mainc}, {n_md}")
-    add(f"    {n_sk} = {kdf_expr(kroot_expr, str_sid_lit)}")
-    add(f"    {n_L} = {n_vault}({n_sk})")
-    add(f"    {n_sp} = {n_dec}({str_sid_lit}, {kroot_expr})")
-    add(f"    {v_prev} = b''")
-    add(f"    {v_cnt} = int.from_bytes({n_sp}[0:4], {H('big')})")
-    add(f"    {v_ix} = 4")
-    add(f"    for _ in range({v_cnt}):")
-    add(f"        {v_ln} = int.from_bytes("
-        f"{n_sp}[{v_ix}:{v_ix} + 4], {H('big')})")
-    add(f"        {v_ix} += 4")
-    add(f"        {v_ect} = {n_sp}[{v_ix}:{v_ix} + {v_ln}]")
-    add(f"        {v_ix} += {v_ln}")
-    if rec.str_ks_order == 0:
-        entry_seed = f"{n_sk} + {v_prev}"
-    elif rec.str_ks_order == 1:
-        entry_seed = f"{v_prev} + {n_sk}"
-    elif rec.str_ks_order == 2:
-        entry_seed = f"{n_sk} + {v_prev} + {n_sk}"
-    else:
-        entry_seed = f"{v_prev} + {n_sk} + {v_prev}"
-    add(f"        {v_raw} = bytes(a ^ b for a, b in zip(")
-    add(f"            {v_ect}, {n_ksf}({entry_seed}, len({v_ect}))))")
-    add(f"        {n_L}.add({v_raw})")
-    add(f"        {v_prev} = {n_kh}({v_raw}).digest()")
-    add(f"    {n_L}.finish()")
-    add(f"    {n_pd2} = {n_hf}({n_sp}).digest()")
+    # 模块导入先于串表逐条解密：pygame 等 C 扩展的 import 对进程状态
+    # 敏感（GC 轮询/大分配后更容易在导入期触发解释器级异常），先完成
+    # 导入再做数千次小对象分配。
     add(f"    {n_ns} = {{")
     add(f"        {H('__name__')}: 'runtime',")
     add(f"        {H('__file__')}: {n_os}.path.abspath(__file__),")
@@ -1085,22 +1116,83 @@ def loader_source(spec: PayloadSpec, *, main_name: str,
         add(f"        {n_ns}[{H(mod)}] = {n_imp}({H(mod)})")
         add("    except Exception:")
         add(f"        {n_ns}[{H(mod)}] = None")
+    add(f"    {n_sk} = {kdf_expr(kroot_expr, str_sid_lit)}")
+    add(f"    {n_L} = {n_vault}({n_sk})")
+    add(f"    {n_sp} = {n_dec}({str_sid_lit}, {kroot_expr})")
+    # 热循环外预取：逐调用点条目可能上万，把 H()/bytes() 构造成本
+    # 从每条目数次降到一次。
+    add(f"    {v_bo} = {H('big')}")
+    add(f"    {v_kb} = bytes({n_k})")
+    add(f"    {v_cnt} = int.from_bytes({n_sp}[0:4], {v_bo})")
+    add(f"    {v_ix} = 4")
+    add(f"    for _ in range({v_cnt}):")
+    add(f"        {v_sidx} = int.from_bytes("
+        f"{n_sp}[{v_ix}:{v_ix} + 4], {v_bo})")
+    add(f"        {v_ix} += 4")
+    add(f"        {v_stok} = int.from_bytes("
+        f"{n_sp}[{v_ix}:{v_ix} + 4], {v_bo})")
+    add(f"        {v_ix} += 4")
+    add(f"        {v_ln} = int.from_bytes("
+        f"{n_sp}[{v_ix}:{v_ix} + 4], {v_bo})")
+    add(f"        {v_ix} += 4")
+    add(f"        {v_ect} = {n_sp}[{v_ix}:{v_ix} + {v_ln}]")
+    add(f"        {v_ix} += {v_ln}")
+    add(f"        {v_sd} = {v_kb} + "
+        f"{v_sidx}.to_bytes(4, {v_bo}) + "
+        f"{v_stok}.to_bytes(4, {v_bo})")
+    add(f"        {v_raw} = bytes(a ^ b for a, b in zip(")
+    add(f"            {v_ect}, {n_ksf}({v_sd}, len({v_ect}))))")
+    add(f"        {n_L}.add({v_raw}, {v_sidx}, {v_stok})")
+    add(f"    {n_L}.finish()")
+    add(f"    {n_pd2} = {n_hf}({n_sp}).digest()")
     add(f"    {n_ns}[{H(strtable_name)}] = {n_L}")
-    add(f"    {n_ns}[{H('ASSETS_DIR')}] = {n_os}.path.join(")
-    add(f"        {n_os}.path.dirname({n_os}.path.abspath(__file__)), "
-        f"{adir!r})")
-    add(f"    {n_mp} = {n_dec}({main_sid_hex!r}, {n_pd2})")
-    add(f"    {n_mainc} = {n_mar}.loads({n_mp})[{H('c')}]")
-    add(f"    {n_md} = {n_hf}({n_mp}).digest()")
-    add(f"    {n_L}.allow_tree({n_mainc})")
-    add(f"    {n_ex}({n_mainc}, {n_ns})")
+    if native:
+        # D4：stage1 与真簇已编译进 game 扩展。game 模块顶层常量会
+        # 立即求值字符串表，因此在 import 前把 Vault 临时挂到 builtins，
+        # 导入后移入 game 命名空间并删除 builtins 属性。
+        # 资产段直接链在字符串表段之后。
+        add(f"    {n_md} = {n_pd2}")
+        add(f"    setattr({n_bi}, {H(strtable_name)}, {n_L})")
+        add("    try:")
+        add(f"        {n_gm} = {n_imp}({H('game')})")
+        add("    finally:")
+        add("        try:")
+        add(f"            delattr({n_bi}, {H(strtable_name)})")
+        add("        except Exception:")
+        add("            pass")
+        add(f"    {v_gf} = getattr({n_gm}, {H('__file__')}, '')")
+        add(f"    {v_gd} = ({n_os}.path.dirname("
+            f"{n_os}.path.abspath({v_gf})) if {v_gf} "
+            f"else {n_sys}.path[0])")
+        add(f"    setattr({n_gm}, {H(strtable_name)}, {n_L})")
+        add(f"    setattr({n_gm}, {H(cluster_helper)}, {n_noop})")
+        add(f"    setattr({n_gm}, {H(asset_helper)}, {n_alh})")
+        add(f"    setattr({n_gm}, {H('ASSETS_DIR')}, "
+            f"{n_os}.path.join({v_gd}, {adir!r}))")
+        add(f"    setattr({n_gm}, {H('__name__')}, {H('runtime')})")
+        add(f"    setattr({n_gm}, {H('__file__')}, "
+            f"{n_os}.path.abspath({v_gf}))")
+        add(f"    {n_ns}[{H('ASSETS_DIR')}] = "
+            f"{n_os}.path.join({v_gd}, {adir!r})")
+        add(f"    {n_ns}[{H(main_name)}] = "
+            f"getattr({n_gm}, {H(main_name)})")
+    else:
+        add(f"    {n_ns}[{H('ASSETS_DIR')}] = {n_os}.path.join(")
+        add(f"        {n_os}.path.dirname({n_os}.path.abspath(__file__)), "
+            f"{adir!r})")
+        add(f"    {n_mp} = {n_dec}({main_sid_hex!r}, {n_pd2})")
+        add(f"    {n_mainc} = {n_mar}.loads({n_mp})[{H('c')}]")
+        add(f"    {n_md} = {n_hf}({n_mp}).digest()")
+        add(f"    {n_L}.allow_tree({n_mainc})")
+        add(f"    {n_ex}({n_mainc}, {n_ns})")
     add()
 
     # ---- 函数簇懒加载 ----
     p_cid = name('p')
     p_g = name('p')
     v_cc = name('v')
-    add(f"{n_csid} = ({', '.join(repr(h) for h in cluster_sid_hexes)},)")
+    sid_text = ', '.join(repr(h) for h in cluster_sid_hexes)
+    add(f"{n_csid} = ({sid_text},)" if sid_text else f"{n_csid} = ()")
     add(f"def {n_clh}({p_cid}, {p_g}):")
     add(f"    {v_cc} = {n_mar}.loads("
         f"{n_dec}({n_csid}[{p_cid}], {n_md}))")

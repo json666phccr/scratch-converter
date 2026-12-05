@@ -306,11 +306,17 @@ def obfuscate_sb3(input_path: str,
 
         result = obfuscate_module(tree, seed,
                                   foreign_names=collect_foreign_method_names())
-        stage1_code = compile_module(result.tree, seed)
+        # D4：native 下 stage1 与真簇直接编译进 game 扩展，不再生成
+        # marshal 字节码段。
+        stage1_code = None if native else compile_module(result.tree, seed)
 
         spec = build_payload(
-            stage1_code, result.clusters, result.str_entries,
-            payload_assets, seed, license=license_binding)
+            stage1_code,
+            [] if native else result.clusters,
+            result.str_entries, payload_assets, seed,
+            license=license_binding,
+            tokens=result.str_tokens,
+            native=native)
         asset_dir_name = (
             os.path.splitext(os.path.basename(output_path))[0] + '_assets')
         source = loader_source(
@@ -325,11 +331,23 @@ def obfuscate_sb3(input_path: str,
             frame_check=not native,
             self_hash=not native,
             selfcheck_salt=spec.recipe.license_bind or b'',
-            decoy_entries=result.decoy_entries)
+            decoy_entries=() if native else result.decoy_entries,
+            native=native)
 
         if native:
-            from .native import build_native
-            build_dir = build_native(source, output_path, seed)
+            from .native import (assemble_game_source, build_native,
+                                 game_preamble)
+            # D4：stage1 已含全部函数/类，只需把簇里的真实 main 追加
+            # 覆盖 trampoline；诱饵簇含随机打乱基类的类定义，且其判据
+            # 在 native 下不适用，不参与编译。
+            game_body = assemble_game_source(
+                ast.unparse(result.tree), result.clusters, result.main_name)
+            # Cython 需要显式知道运行期由加载器注入/纯 Python 才解析的
+            # 全局名（strtable、cluster_helper 等），并恢复被隐藏的模块
+            # import；前缀只影响编译期的名字解析。
+            game_source = game_preamble(game_body) + "\n" + game_body
+            build_dir = build_native(source, output_path, seed,
+                                     game_source=game_source)
             return ObfuscationResult(
                 output=build_dir,
                 asset_count=len(names),

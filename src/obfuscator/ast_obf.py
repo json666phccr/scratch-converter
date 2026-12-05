@@ -114,6 +114,8 @@ class ObfResult:
     main_name: str
     strtable_name: str
     str_entries: List[str] = field(default_factory=list)
+    # D6：逐调用点令牌 (索引, 令牌)，同一字符串的每次出现各自一条
+    str_tokens: List[Tuple[int, int]] = field(default_factory=list)
     cluster_helper: str = ''
     clusters: List[str] = field(default_factory=list)  # index = cluster id
     decoy_count: int = 0                                # 已混入 clusters
@@ -445,15 +447,35 @@ def _target_arity(node) -> int:
 # ===================== 链式字符串表 =====================
 
 class _StringTable:
-    def __init__(self):
+    """字符串表 + 逐调用点令牌（D6）。
+
+    同一字符串在源码中每次出现都会分配一个独立令牌；AST 下标写成
+    ``table[(idx, token)]``。加载器按 ``kroot + idx + token`` 逐条派生
+    密钥流，因此找到字符串表密文后也没法用一把密钥循环解出全部明文。
+    """
+
+    def __init__(self, rng: random.Random):
         self.entries: List[str] = []
         self.index: Dict[str, int] = {}
+        self.tokens: List[Tuple[int, int]] = []
+        self._rng = rng
+        self._used: Set[Tuple[int, int]] = set()
 
     def idx(self, value: str) -> int:
         if value not in self.index:
             self.index[value] = len(self.entries)
             self.entries.append(value)
         return self.index[value]
+
+    def token(self, index: int) -> int:
+        while True:
+            token = self._rng.getrandbits(
+                self._rng.choice((12, 13, 14, 15, 16)))
+            key = (index, token)
+            if key not in self._used:
+                self._used.add(key)
+                self.tokens.append(key)
+                return token
 
 
 class _StrEncodeTransformer(ast.NodeTransformer):
@@ -467,9 +489,13 @@ class _StrEncodeTransformer(ast.NodeTransformer):
         if node.value == '__main__':
             return node
         index = self.table.idx(node.value)
+        token = self.table.token(index)
         return ast.copy_location(ast.Subscript(
             value=_n(self.table_name),
-            slice=ast.Constant(value=index),
+            slice=ast.Tuple(
+                elts=[ast.Constant(value=index),
+                      ast.Constant(value=token)],
+                ctx=ast.Load()),
             ctx=ast.Load()), node)
 
     def visit_JoinedStr(self, node: ast.JoinedStr):
@@ -747,15 +773,23 @@ def _shuffle_string_table(tree: ast.Module, table: _StringTable,
         mapping[index] = final.index(value)
 
     # 与引用收集完全相同的 ast.walk 遍历重写（避免 NodeTransformer
-    # 与 walk 的访问差异导致漏改）
+    # 与 walk 的访问差异导致漏改）。D6 下标是 (idx, token) 元组，
+    # 只置换元组首项，令牌保持不变。
     for n in ast.walk(tree):
-        if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)
-                and n.value.id == strtable_name
-                and isinstance(n.slice, ast.Constant)
-                and isinstance(n.slice.value, int)
-                and n.slice.value in mapping):
-            n.slice.value = mapping[n.slice.value]
+        if not (isinstance(n, ast.Subscript)
+                and isinstance(n.value, ast.Name)
+                and n.value.id == strtable_name):
+            continue
+        slice_node = n.slice
+        if (isinstance(slice_node, ast.Tuple)
+                and len(slice_node.elts) == 2
+                and isinstance(slice_node.elts[0], ast.Constant)
+                and isinstance(slice_node.elts[0].value, int)):
+            slice_node.elts[0].value = mapping[slice_node.elts[0].value]
     table.entries = final
+    # 调用点令牌跟随条目下标一起置换（否则 Vault 键与代码下标不一致）
+    table.tokens = [(mapping[index], token)
+                    for index, token in table.tokens]
     ast.fix_missing_locations(tree)
 
 
@@ -860,7 +894,7 @@ def obfuscate_module(tree: ast.Module,
     _rewrite_attr_statements(tree, rng)
     ast.fix_missing_locations(tree)
 
-    table = _StringTable()
+    table = _StringTable(rng)
     _encode_strings(tree, table, strtable_name)
 
     # 字符串表定稿：语义诱饵均匀混入 + 全表随机置换（引用下标重写，
@@ -924,6 +958,7 @@ def obfuscate_module(tree: ast.Module,
         main_name=mapping.get('main', 'main'),
         strtable_name=strtable_name,
         str_entries=table.entries,
+        str_tokens=table.tokens,
         cluster_helper=cluster_helper,
         clusters=[combined[i] for i in order],
         decoy_count=len(decoy_pairs),

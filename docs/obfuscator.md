@@ -11,7 +11,9 @@ v2 强化版在 v1（常量折叠 + 字符串加密 + 载荷加密）之上新�
 - **属性派发表**：所有属性/方法访问改写为 `getattr(obj, 加密表引用)`，
   `co_names` 中不再出现 `move/say/broadcast` 等 Scratch 方法名；
 - **类方法重命名**（黑名单保护 threading/os/pygame 同名方法）；
-- **链式加密字符串表**：条目间哈希链关联，一次性展开解码；
+- **逐调用点令牌字符串表**：每个字符串常量出现点分配独立 12~16bit
+  令牌，密文密钥流种子 = `kroot + 条目索引 + 令牌`；同一字符串在 N 个
+  调用点产生 N 份独立密文，拿到表密文也无法用一把密钥全量导出；
 - **函数簇懒加载**：顶层函数拆分为独立加密的簇，trampoline 首次调用才解密，
   hook 一次 `exec` 只能拿到单个簇；
 - **密钥分裂**：主密钥 = SHA256(8 个散布的 64 位片段)，文件中不存在完整密钥；
@@ -52,10 +54,12 @@ v2 强化版在 v1（常量折叠 + 字符串加密 + 载荷加密）之上新�
   与产物**（0.13.4 起由开发者构建时 `--license-fp` 传入），机器不对即
   解密失败。**离线且未在授权机上插桩时**，无 fp 无法复算 K'；但在授权机
   上做一次运行时插桩/内存读取即可恢复该产物，许可证不是“防逆向”；
-- **原生编译（Tier 2，可选）**：`--native` 把 loader 编译为 Cython 扩展
-  （`main.py + core*.pyd`，已剥离调试信息），字节码级工具（marshal dump /
-  pycdc / exec hook）失效、反编译成本显著提高；但**数据提取不依赖反编译**
-  （压缩字符串表、片段/表材料、运行时内存都可能被提取），native 不等于加密。
+- **原生编译（Tier 2，可选）**：`--native` 把 loader 与 **stage1 + 真实
+  main** 一起编译为 Cython 扩展（`main.py + core*.pyd + game*.pyd`，已
+  剥离调试信息），分发物中不再有游戏逻辑的 Python 字节码；字节码级工具
+  （marshal dump / pycdc / exec hook）失效、反编译成本显著提高。但
+  **数据提取不依赖反编译**（字符串表、片段/表材料、运行时内存仍可能被
+  提取），native 不等于加密。
 
 > 重要：任何纯 Python 本地混淆都不是不可破解的加密。本工具的目标是显著提高
 > 阅读、搜索、直接复用源码的成本，同时保证项目正常运行。确定要逆向的人仍然
@@ -339,10 +343,14 @@ python -m obfuscator game.sb3 game_native/ --native \
     --license-file license.dat
 ```
 
-产物为 `main.py`（壳）+ `core.cpXXX-xxx.pyd`（原生扩展）：解密、许可证
-绑定、探针、exec 全在原生代码内，marshal dump / pycdc / exec hook 等
-字节码级工具对原生扩展失效；反编译需要 IDA/Ghidra 级工具且有明显摩擦。
-但**数据提取不需要反编译**，反编译摩擦不等于保密。
+产物为 `main.py`（壳）+ `core.cpXXX-xxx.pyd`（loader：解密、许可证绑定、
+探针）+ `game.cpXXX-xxx.pyd`（stage1 + 真实 main；簇是 stage1 的加密
+副本，诱饵簇不参与编译）。加载器解密
+字符串表与资产后，导入 `game`、注入运行时命名空间并调用其 `main`。
+marshal dump / pycdc / exec hook 等字节码级工具对两个扩展都失效；
+反编译需要 IDA/Ghidra 级工具且有明显摩擦。构建时 Cython 会为整个运行时
+生成数十 MB C 代码，native 构建耗时显著高于纯 Python 模式。但**数据提取
+不需要反编译**，反编译摩擦不等于保密。
 
 ---
 

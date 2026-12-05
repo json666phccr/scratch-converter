@@ -668,11 +668,14 @@ def test_native_build():
         proc = subprocess.run(
             [sys.executable, "-m", "obfuscator", sb3, out_dir,
              "--native", "--seed", "23"],
-            capture_output=True, text=True, timeout=600, env=env,
+            capture_output=True, text=True, timeout=1500, env=env,
             stdin=subprocess.DEVNULL)
         assert proc.returncode == 0, proc.stderr
         entries = os.listdir(out_dir)
         assert any(e.startswith('core.') and e.endswith(
+            ('.pyd', '.so')) for e in entries), entries
+        # D4：stage1 + 真实 main 编译进 game 扩展，不再有独立字节码段
+        assert any(e.startswith('game.') and e.endswith(
             ('.pyd', '.so')) for e in entries), entries
         assert 'main.py' in entries
         # 解密器必须是原生扩展：目录里没有含分段表的 Python 源码
@@ -974,6 +977,12 @@ def test_vault_no_plaintext_window():
 os.environ['SDL_VIDEODRIVER'] = 'dummy'
 os.environ['SDL_AUDIODRIVER'] = 'dummy'
 sys.argv = ['probe', '--headless', '--frames', '30', '--no-audio']
+# CPython 3.11 已知竞争：gc.get_objects() 会给正在由生成器构建的
+# tuple 增加引用，使 PyTuple_SetItem 的 refcount==1 检查失败并抛
+# SystemError(tupleobject.c)。这里先导入 pygame，避免轮询线程运行
+# 期间首次导入 pkg_resources/typing 触发该竞争；测试目标仍是加载器
+# 启动期是否出现 list[str] 明文窗口。
+import pygame
 marker = 'TOP SECRET UNIQUE'
 plain = []
 stop = False
@@ -1219,6 +1228,29 @@ def test_decoy_clusters_loadable():
     return True
 
 
+def test_string_table_call_tokens():
+    """OBF-2r 报告 D6：同一字符串的每个调用点使用独立令牌"""
+    print("[测试105r] 字符串逐调用点令牌")
+
+    import ast
+    from obfuscator.ast_obf import obfuscate_module
+
+    source = ("def a():\n    return 'dup'\n"
+              "def b():\n    return 'dup'\n")
+    result = obfuscate_module(ast.parse(source), 3)
+    pairs = [(idx, token) for idx, token in result.str_tokens
+             if result.str_entries[idx] == 'dup']
+    assert len(pairs) >= 2, pairs
+    assert len({token for _idx, token in pairs}) == len(pairs), pairs
+    text = ast.unparse(result.tree)
+    assert "'dup'" not in text
+    # 引用形式必须是二元组下标，而不是裸索引
+    assert "[(1" not in text and "[1]" not in text
+
+    print("  [PASS] 字符串逐调用点令牌通过")
+    return True
+
+
 def test_sb3obf_rejects_unknown_flags():
     """OBF-2q 报告 D10：sb3obf 不再静默忽略 --native/--license-*"""
     print("[测试105q] sb3obf 未知参数")
@@ -1264,5 +1296,6 @@ TESTS = [
     test_memory_code_tamper_detected,
     test_audit_hook_guard,
     test_decoy_clusters_loadable,
+    test_string_table_call_tokens,
     test_sb3obf_rejects_unknown_flags,
 ]
