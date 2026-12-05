@@ -33,3 +33,7 @@ env/
 
 # 本地示例项目（含用户自己的 sb3/py 与导出素材，不上传）
 /example/
+
+# 混淆器内部文档（保留本地，不随仓库分发）
+/docs/obfuscator.md
+/docs/obfuscator-hardening.md
