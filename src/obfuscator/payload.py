@@ -98,9 +98,30 @@ def _digest_code(code, hash_fn) -> bytes:
     return hash_fn(b''.join(parts)).digest()
 
 
+_XOR_CHUNK = 1 << 20
+
+
 def _xor(data: bytes, key: bytes) -> bytes:
-    return bytes(byte ^ key[index % len(key)]
-                 for index, byte in enumerate(data))
+    """逐字节异或（data[i] ^ key[i % len(key)]）。
+
+    走大整数异或（C 级）而非逐字节生成器；分块处理以限制超大资产的
+    峰值内存，分块时按偏移旋转密钥保证相位连续。
+    """
+    size = len(data)
+    if size == 0 or not key:
+        return bytes(data)
+    klen = len(key)
+    out = bytearray(size)
+    for start in range(0, size, _XOR_CHUNK):
+        block = data[start:start + _XOR_CHUNK]
+        length = len(block)
+        offset = start % klen
+        rotated = key[offset:] + key[:offset]
+        stream = (rotated * (length // klen + 1))[:length]
+        out[start:start + length] = (
+            int.from_bytes(block, 'big')
+            ^ int.from_bytes(stream, 'big')).to_bytes(length, 'big')
+    return bytes(out)
 
 
 @dataclass

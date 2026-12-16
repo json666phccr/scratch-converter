@@ -184,22 +184,25 @@ class ScratchWriter:
         return current
 
     def _walk_statements(self, statements: List[Statement]):
-        """递归遍历语句树（body/else_body/next）"""
-        seen = set()
+        """遍历语句树（body/else_body/next），先序且去重。
 
-        def walk(stmt):
+        用显式栈代替递归生成器（`yield from` 链在大项目里是主要热点）；
+        入栈顺序反转，保证产出顺序与递归版本完全一致。
+        """
+        seen = set()
+        stack = list(reversed(statements))
+        while stack:
+            stmt = stack.pop()
             if stmt is None or id(stmt) in seen:
-                return
+                continue
             seen.add(id(stmt))
             yield stmt
-            for child in stmt.body:
-                yield from walk(child)
-            for child in stmt.else_body:
-                yield from walk(child)
-            yield from walk(stmt.next)
-
-        for stmt in statements:
-            yield from walk(stmt)
+            if stmt.next is not None:
+                stack.append(stmt.next)
+            for child in reversed(stmt.else_body):
+                stack.append(child)
+            for child in reversed(stmt.body):
+                stack.append(child)
 
     def _collect_broadcast_names(self, project: ProjectIR) -> List[str]:
         """收集项目中使用的广播名"""

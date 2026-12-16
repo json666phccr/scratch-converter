@@ -455,6 +455,107 @@ hits = count_char("banana", "a")
     return True
 
 
+def test_general_python_string_methods_and_list_args():
+    """字符串方法、列表作为函数参数、多返回值解构"""
+    print("[测试89] 通用Python字符串方法/列表参数/多返回值")
+    from general_python import parse_general_project
+    from python_generator import generate_python
+
+    code = '''
+text = "Hello, World"
+up = text.upper()
+low = text.lower()
+trimmed = "  pad  ".strip()
+replaced = text.replace("World", "Scratch")
+index = text.find("World")
+missing = text.find("zzz")
+starts = text.startswith("Hello")
+ends = text.endswith("World")
+parts = text.split(", ")
+joined = "-".join(parts)
+words = "  a b   c ".split()
+
+def total_of(nums):
+    acc = 0
+    for item in nums:
+        acc = acc + item
+    return acc
+
+def push_twice(items, value):
+    items.append(value)
+    items.append(value)
+
+def min_max(nums):
+    lo = nums[0]
+    hi = nums[0]
+    for item in nums:
+        if item < lo:
+            lo = item
+        if item > hi:
+            hi = item
+    return lo, hi
+
+def first_char(text):
+    return text[0]
+
+nums = [4, 1, 7]
+sum_all = total_of(nums)
+push_twice(nums, 9)
+min_value, max_value = min_max(nums)
+head = first_char("abc")
+done = 1
+'''
+    project = parse_general_project(code, 'StringMethods')
+    assert not project.warnings, f"不应有未支持特性: {project.warnings}"
+
+    data = write_scratch_project(project)
+    opcodes = set()
+    for target in data['targets']:
+        for block in target['blocks'].values():
+            opcodes.add(block['opcode'])
+    for expected in ('data_itemnumoflist', 'data_itemoflist',
+                     'operator_contains', 'control_repeat_until',
+                     'data_addtolist', 'procedures_call'):
+        assert expected in opcodes, f"缺少积木: {expected}"
+
+    generated = generate_python(project)
+    namespace = {}
+    exec(compile(generated, '<generated>', 'exec'), namespace)
+    runtime = namespace['ScratchRuntime'](headless=True, audio=False)
+    sprite = namespace['StringMethods']()
+    runtime.add_sprite(sprite)
+    try:
+        sprite.run()
+        runtime.green_flag()
+        import time
+        for _ in range(240):
+            runtime.step()
+            time.sleep(0.004)
+            if getattr(sprite, 'done', 0) == 1:
+                break
+    finally:
+        runtime.running = False
+        runtime.shutdown()
+
+    assert sprite.up == 'HELLO, WORLD', f"upper: {sprite.up!r}"
+    assert sprite.low == 'hello, world', f"lower: {sprite.low!r}"
+    assert sprite.trimmed == 'pad', f"strip: {sprite.trimmed!r}"
+    assert sprite.replaced == 'Hello, Scratch', f"replace: {sprite.replaced!r}"
+    assert sprite.index == 7, f"find: {sprite.index!r}"
+    assert sprite.missing == -1, f"find 未命中: {sprite.missing!r}"
+    assert sprite.starts and sprite.ends, "startswith/endswith"
+    assert sprite.joined == 'Hello-World', f"split+join: {sprite.joined!r}"
+    assert list(sprite.words) == ['a', 'b', 'c'], f"空白切分: {sprite.words!r}"
+    assert sprite.sum_all == 12, f"列表参数求和: {sprite.sum_all!r}"
+    assert list(sprite.nums) == [4, 1, 7, 9, 9], f"列表参数拷回: {sprite.nums!r}"
+    assert sprite.min_value == 1 and sprite.max_value == 9, \
+        f"多返回值: {sprite.min_value!r}/{sprite.max_value!r}"
+    assert sprite.head == 'a', f"字符串参数的列表语义: {sprite.head!r}"
+
+    print("  [PASS] 通用Python字符串方法/列表参数/多返回值通过")
+    return True
+
+
 TESTS = [
     test_general_python_mode,
     test_general_python_more_syntax,
@@ -462,4 +563,5 @@ TESTS = [
     test_general_python_builtins_and_methods,
     test_general_python_extended_syntax,
     test_general_python_recursion_and_more_syntax,
+    test_general_python_string_methods_and_list_args,
 ]

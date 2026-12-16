@@ -4,17 +4,88 @@
 构建时导入 pygame 与标准库，收集其模块与常用类的全部公开属性名。
 这些名字一律不参与类方法重命名，避免 `rect.move()`、`mixer.pause()`、
 `cond.wait()` 这类外部对象调用被改名后崩溃。
+
+导入 pygame 会连带触发 pkg_resources 扫描整个 site-packages（数秒），
+因此结果按「解释器版本 + pygame 版本」缓存到临时目录，重复构建不再
+重复支付这笔开销。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
-from typing import Set
+import sys
+import tempfile
+from typing import Optional, Set
 
 _IDENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
+_CACHE: Optional[Set[str]] = None
+
+
+def _pygame_stamp() -> str:
+    """pygame 安装戳（包入口大小 + 修改时间）。
+
+    用 find_spec + stat 取戳（几十毫秒），避免 importlib.metadata 首次
+    导入的 0.5s 开销；升级 pygame 后戳变化即缓存失效。
+    """
+    try:
+        from importlib.util import find_spec
+        spec = find_spec('pygame')
+        if spec is None or not spec.origin:
+            return 'none'
+        info = os.stat(spec.origin)
+        return f'{info.st_size}:{info.st_mtime_ns}'
+    except Exception:
+        return 'none'
+
+
+def _cache_path() -> str:
+    key = hashlib.sha1(
+        f"{sys.version_info[:3]}|{_pygame_stamp()}|{sys.prefix}"
+        .encode('utf-8')).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), 'scratch-converter',
+                        f'obf_foreign_names_{key}.json')
+
+
+def _load_cache(path: str) -> Optional[Set[str]]:
+    try:
+        with open(path, encoding='utf-8') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, list) and all(isinstance(item, str)
+                                      for item in data):
+        return set(data)
+    return None
+
+
+def _save_cache(path: str, names: Set[str]) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(sorted(names), handle)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
 
 def collect_foreign_method_names() -> Set[str]:
+    global _CACHE
+    if _CACHE is None:
+        path = _cache_path()
+        names = _load_cache(path)
+        if names is None:
+            names = _collect()
+            _save_cache(path, names)
+        _CACHE = names
+    return set(_CACHE)
+
+
+def _collect() -> Set[str]:
     names: Set[str] = set()
 
     def absorb(obj) -> None:

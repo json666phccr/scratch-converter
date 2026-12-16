@@ -39,12 +39,13 @@ Scratch JSON  <--->  中间表示(IR)  <--->  Python 代码
 | `python_generator.py` | IR -> Python 代码生成器 |
 | `runtime_code/` | 生成脚本使用的运行时模板；`extensions/` 下按扩展拆分子文件，由 `config.json` 描述处理器、别名与依赖，生成时按需拼装 |
 | `python_parser.py` | Python DSL -> IR 解析器（高保真） |
-| `general_python.py` | 通用 Python -> IR 解析器（实验性） |
+| `general_python/` | 通用 Python -> IR 解析器（实验性）；按职责拆成 `parser` + `statements`/`loops`/`frames`/`functions`/`strings`/`lists`/`exprs` mixin 与 `assets` |
 | `scratch_vm/` | 纯 IR 解释器：直接执行 sb3，支持断点、单步、trace、变量查看与可视化调试 |
-| `scpython/` | `.scpy` 语言编译器：工程目录 -> sb3，支持宏、嵌套角色、资产与自定义扩展 |
+| `scpython/` | `.scpy` 语言编译器：工程目录 -> sb3，支持宏、嵌套角色、资产与自定义扩展；`compiler/` 按 `rules`/`model`/`helpers`/`analyzer`/`role*`/`project` 拆分 |
 | `obfuscator/` | SB3 -> 混淆 Python：常量折叠、AST 混淆、加密载荷、内嵌资产 |
 | `convert_log.py` | 转换日志（阶段、中间状态、异常定位） |
-| `converter.py` | 主转换器入口 |
+| `converter.py` | 主转换器（`ScratchConverter`） |
+| `converter_cli.py` | 命令行子命令分发与演示 |
 
 ## 使用方法
 

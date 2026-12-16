@@ -152,23 +152,31 @@ def _remove_docstrings(tree: ast.Module) -> None:
 
 
 def _collect_function_bound_names(tree: ast.Module) -> Set[str]:
-    bound = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                 ast.Lambda)):
-            continue
-        args = node.args
-        for arg in (list(args.posonlyargs) + list(args.args)
-                    + list(args.kwonlyargs)):
-            bound.add(arg.arg)
-        if args.vararg:
-            bound.add(args.vararg.arg)
-        if args.kwarg:
-            bound.add(args.kwarg.arg)
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and isinstance(
-                    sub.ctx, (ast.Store, ast.Del)):
-                bound.add(sub.id)
+    """函数/lambda 作用域内绑定的名字（参数 + Store/Del）。
+
+    单趟遍历并携带“是否处于函数作用域内”标记；按函数逐棵 walk 子树
+    在嵌套函数下是 O(n·depth)，大项目里能占掉可观的构建时间。
+    """
+    bound: Set[str] = set()
+    stack = [(tree, False)]
+    while stack:
+        node, in_func = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)):
+            args = node.args
+            for arg in (list(args.posonlyargs) + list(args.args)
+                        + list(args.kwonlyargs)):
+                bound.add(arg.arg)
+            if args.vararg:
+                bound.add(args.vararg.arg)
+            if args.kwarg:
+                bound.add(args.kwarg.arg)
+            in_func = True
+        elif in_func and isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, in_func))
     return bound
 
 
@@ -458,6 +466,8 @@ class _StringTable:
         self.entries: List[str] = []
         self.index: Dict[str, int] = {}
         self.tokens: List[Tuple[int, int]] = []
+        # 编码时生成的引用下标节点；置换表序时直接改写，免去整树 walk
+        self.refs: List[ast.Subscript] = []
         self._rng = rng
         self._used: Set[Tuple[int, int]] = set()
 
@@ -490,13 +500,15 @@ class _StrEncodeTransformer(ast.NodeTransformer):
             return node
         index = self.table.idx(node.value)
         token = self.table.token(index)
-        return ast.copy_location(ast.Subscript(
+        ref = ast.copy_location(ast.Subscript(
             value=_n(self.table_name),
             slice=ast.Tuple(
                 elts=[ast.Constant(value=index),
                       ast.Constant(value=token)],
                 ctx=ast.Load()),
             ctx=ast.Load()), node)
+        self.table.refs.append(ref)
+        return ref
 
     def visit_JoinedStr(self, node: ast.JoinedStr):
         # f-string 字面量部分不能替换成下标（unparse 不支持），
@@ -579,7 +591,6 @@ def _perturb_nested(tree: ast.Module, rng: random.Random) -> None:
                 f"abs({_pad_expr(rng)} + 1048576) >= 0",
                 mode='eval').body
             node.generators[0].ifs.append(test)
-    ast.fix_missing_locations(tree)
 
 
 def _inject_pads(tree: ast.Module, rng: random.Random,
@@ -603,7 +614,6 @@ def _inject_pads(tree: ast.Module, rng: random.Random,
                 break
         func.body.insert(rng.randrange(limit + 1), stmt)
     _perturb_nested(tree, rng)
-    ast.fix_missing_locations(tree)
 
 
 def _mutate_decoy(tree: ast.Module, rng: random.Random) -> None:
@@ -637,7 +647,6 @@ def _mutate_decoy(tree: ast.Module, rng: random.Random) -> None:
                        f"for _i in range({rng.randrange(1, 4)})]")
             func.body.insert(rng.randrange(limit + 1),
                              ast.parse(src).body[0])
-    ast.fix_missing_locations(tree)
 
 
 def _pad_cluster_sources(sources: List[str], rng: random.Random,
@@ -745,9 +754,7 @@ def _make_decoy_clusters(clusters: List[str], rng: random.Random,
     return decoys, needed
 
 
-def _shuffle_string_table(tree: ast.Module, table: _StringTable,
-                          strtable_name: str, rng: random.Random
-                          ) -> None:
+def _shuffle_string_table(table: _StringTable, rng: random.Random) -> None:
     """语义诱饵均匀混入 + 全表随机置换，重写代码中的引用下标。"""
     real = list(table.entries)
     existing = set(real)
@@ -768,18 +775,10 @@ def _shuffle_string_table(tree: ast.Module, table: _StringTable,
 
     final = real + decoys
     rng.shuffle(final)
-    mapping = {}
-    for index, value in enumerate(real):
-        mapping[index] = final.index(value)
+    position = {value: index for index, value in enumerate(final)}
+    mapping = {index: position[value] for index, value in enumerate(real)}
 
-    # 与引用收集完全相同的 ast.walk 遍历重写（避免 NodeTransformer
-    # 与 walk 的访问差异导致漏改）。D6 下标是 (idx, token) 元组，
-    # 只置换元组首项，令牌保持不变。
-    for n in ast.walk(tree):
-        if not (isinstance(n, ast.Subscript)
-                and isinstance(n.value, ast.Name)
-                and n.value.id == strtable_name):
-            continue
+    for n in table.refs:
         slice_node = n.slice
         if (isinstance(slice_node, ast.Tuple)
                 and len(slice_node.elts) == 2
@@ -790,7 +789,6 @@ def _shuffle_string_table(tree: ast.Module, table: _StringTable,
     # 调用点令牌跟随条目下标一起置换（否则 Vault 键与代码下标不一致）
     table.tokens = [(mapping[index], token)
                     for index, token in table.tokens]
-    ast.fix_missing_locations(tree)
 
 
 def _split_clusters(tree: ast.Module, rng: random.Random,
@@ -877,7 +875,6 @@ def obfuscate_module(tree: ast.Module,
                      seed: Optional[int] = None,
                      foreign_names: Optional[Set[str]] = None) -> ObfResult:
     rng = random.Random(seed)
-    tree = ast.fix_missing_locations(tree)
     _remove_docstrings(tree)
     _hide_imports(tree)
 
@@ -890,16 +887,14 @@ def obfuscate_module(tree: ast.Module,
     cluster_helper = _random_name(rng, used)
 
     _DispatchLoadTransformer().visit(tree)
-    ast.fix_missing_locations(tree)
     _rewrite_attr_statements(tree, rng)
-    ast.fix_missing_locations(tree)
 
     table = _StringTable(rng)
     _encode_strings(tree, table, strtable_name)
 
     # 字符串表定稿：语义诱饵均匀混入 + 全表随机置换（引用下标重写，
     # "诱饵全部连续位于尾部"的边界判据失效）
-    _shuffle_string_table(tree, table, strtable_name, rng)
+    _shuffle_string_table(table, rng)
 
     clusters = _split_clusters(
         tree, rng, cluster_helper, mapping.get('main', 'main'))

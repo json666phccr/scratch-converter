@@ -156,9 +156,7 @@ class _FoldTrivial(ast.NodeTransformer):
 
 
 def fold_trivial(tree: ast.Module) -> None:
-    tree = ast.fix_missing_locations(tree)
     _FoldTrivial().visit(tree)
-    ast.fix_missing_locations(tree)
 
 
 # ---------------------------------------------------------------- 3. 恒定函数内联
@@ -226,7 +224,6 @@ def inline_constant_functions(tree: ast.Module) -> None:
     tree.body = [n for n in tree.body if not (
         isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         and n.name in safe)]
-    ast.fix_missing_locations(tree)
 
 
 # ---------------------------------------------------------------- 4. 局部变量名混淆
@@ -330,7 +327,6 @@ class _LocalRenamer:
         for node in list(tree.body):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self._process(node, 'def')
-        ast.fix_missing_locations(tree)
 
     def _process(self, node, kind: str) -> None:
         if kind != 'def' and kind != 'asyncdef':
@@ -537,7 +533,6 @@ class {cls_name}:
     # 插到模块头部区域之后（避免干扰 __name__ 守卫的位置判断）
     insert_at = min(2, len(tree.body))
     tree.body[insert_at:insert_at] = body
-    ast.fix_missing_locations(tree)
 
 
 # ---------------------------------------------------------------- 入口
