@@ -11,6 +11,7 @@ from ir import (
 
 )
 from python_parser import PythonParser
+from runtime_code import SPRITE_METHOD_NAMES
 
 from .assets import default_backdrop, default_costume
 from .statements import StatementsMixin
@@ -341,7 +342,7 @@ class GeneralPythonParser(StatementsMixin, LoopsMixin, FramesMixin, FunctionsMix
         'wait', 'wait_until', 'stop', 'stop_all', 'stop_other_scripts',
         'create_clone', 'delete_this_clone', 'ask_and_wait', 'reset_timer',
         'broadcast', 'broadcast_and_wait', 'extension', 'run',
-    }
+    } | SPRITE_METHOD_NAMES
 
     _VAR_STATEMENTS = {
         BlockType.SET_VARIABLE, BlockType.CHANGE_VARIABLE,

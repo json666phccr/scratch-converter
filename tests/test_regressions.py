@@ -1128,6 +1128,241 @@ def test_broadcast_input_order():
     return True
 
 
+def test_boolean_empty_input_defaults_false():
+    """布尔积木缺输入按 false 处理（not→true，or/and→false）"""
+    print("[测试107] 空输入布尔积木默认值")
+
+    import time
+
+    project = make_project({
+        "b1": block("event_whenflagclicked", "b2", None, top_level=True),
+        "b2": block("data_setvariableto", "b3", "b1",
+                    inputs={"VALUE": [3, "notblock"]},
+                    fields={"VARIABLE": ["默认值-不成立", "v1"]}),
+        "b3": block("data_setvariableto", "b4", "b2",
+                    inputs={"VALUE": [3, "orblock"]},
+                    fields={"VARIABLE": ["默认值-或", "v2"]}),
+        "b4": block("data_setvariableto", None, "b3",
+                    inputs={"VALUE": [3, "andblock"]},
+                    fields={"VARIABLE": ["默认值-与", "v3"]}),
+        # 三个运算积木没有任何输入：Scratch 按 false 处理
+        "notblock": block("operator_not", None, "b2", inputs={}),
+        "orblock": block("operator_or", None, "b3", inputs={}),
+        "andblock": block("operator_and", None, "b4", inputs={}),
+    }, name="BoolDefault")
+    project["targets"][0]["variables"] = {
+        "v1": ["默认值-不成立", 0],
+        "v2": ["默认值-或", 0],
+        "v3": ["默认值-与", 0],
+    }
+
+    parsed = parse_scratch_project(project)
+    sprite = parsed.sprites[0]
+    values = {}
+
+    def walk(expr):
+        if expr is None:
+            return
+        if expr.type == ExprType.NOT and expr.right is not None:
+            values['not'] = expr.right
+        elif expr.type in (ExprType.OR, ExprType.AND):
+            values[expr.type.name.lower()] = (expr.left, expr.right)
+        for child in (expr.left, expr.right):
+            walk(child)
+        for child in list(expr.children or []) + list(expr.args or []):
+            walk(child)
+
+    for stmt in sprite.statements:
+        stack = [stmt]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            walk(cur.value)
+            walk(cur.condition)
+            stack.extend(cur.body)
+            stack.extend(cur.else_body)
+            if cur.next is not None:
+                stack.append(cur.next)
+
+    assert values['not'].type == ExprType.BOOLEAN and values['not'].value is False, \
+        f"not 的缺省输入应为 false: {values['not']!r}"
+    for kind in ('or', 'and'):
+        left, right = values[kind]
+        assert left.type == ExprType.BOOLEAN and left.value is False, \
+            f"{kind} 的缺省输入应为 false: {left!r}"
+        assert right.type == ExprType.BOOLEAN and right.value is False, \
+            f"{kind} 的缺省输入应为 false: {right!r}"
+
+    code = generate_python(parsed)
+    assert "_sc_not(False)" in code, "not(空) 应生成 _sc_not(False)"
+    assert "_sc_or(False, False)" in code, "or(空,空) 应生成 _sc_or(False, False)"
+    assert "_sc_and(False, False)" in code, "and(空,空) 应生成 _sc_and(False, False)"
+
+    namespace = {}
+    exec(compile(code, "<generated>", "exec"), namespace)
+    runtime = namespace["ScratchRuntime"](headless=True, audio=False)
+    sprite_obj = namespace["BoolDefault"]()
+    runtime.add_sprite(sprite_obj)
+    try:
+        sprite_obj.run()
+        runtime.green_flag()
+        for _ in range(8):
+            runtime.step()
+            time.sleep(0.003)
+        assert getattr(sprite_obj,
+                       sprite.variable_attrs["默认值-不成立"]) is True, \
+            "not(空) 应为 true"
+        assert getattr(sprite_obj,
+                       sprite.variable_attrs["默认值-或"]) is False, \
+            "or(空,空) 应为 false"
+        assert getattr(sprite_obj,
+                       sprite.variable_attrs["默认值-与"]) is False, \
+            "and(空,空) 应为 false"
+    finally:
+        runtime.running = False
+        runtime.shutdown()
+
+    print("  [PASS] 空输入布尔积木默认值通过")
+    return True
+
+
+def test_variable_name_collides_with_procedure():
+    """变量与自制积木同名：实例赋值不得覆盖同名方法"""
+    print("[测试108] 变量与自制积木同名")
+
+    import time
+
+    mutation = {
+        "tagName": "mutation",
+        "children": [],
+        "proccode": "链接测试",
+        "argumentids": "[]",
+        "argumentnames": "[]",
+        "argumentdefaults": "[]",
+        "warp": "false",
+    }
+    project = make_project({
+        "b1": block("event_whenflagclicked", "b2", None, top_level=True),
+        "b2": block("data_setvariableto", "b3", "b1",
+                    inputs={"VALUE": [1, [4, "42"]]},
+                    fields={"VARIABLE": ["链接测试", "v1"]}),
+        "b3": block("procedures_call", None, "b2", {}, mutation=mutation),
+        "d1": block("procedures_definition", "d2", None, top_level=True),
+        "p1": block("procedures_prototype", None, "d1", {}, mutation=mutation),
+        "d2": block("looks_say", None, "d1",
+                    {"MESSAGE": [1, [10, "called"]]}),
+    }, name="NameClash")
+    blocks = project["targets"][0]["blocks"]
+    blocks["d1"]["inputs"]["custom_block"] = [1, "p1"]
+    project["targets"][0]["variables"] = {"v1": ["链接测试", 0]}
+
+    parsed = parse_scratch_project(project)
+    sprite = parsed.sprites[0]
+    # 变量属性让位（加前缀），自制积木方法名保持不变
+    assert sprite.variable_attrs.get("链接测试") != "链接测试", \
+        "与自制积木同名的变量属性必须改名"
+
+    code = generate_python(parsed)
+    assert "def 链接测试(self" in code, "自制积木方法名应保留"
+    assert "self.链接测试 = " not in code, \
+        "变量赋值不得写成 self.链接测试（会遮蔽同名方法）"
+
+    namespace = {}
+    exec(compile(code, "<generated>", "exec"), namespace)
+    runtime = namespace["ScratchRuntime"](headless=True, audio=False)
+    sprite_obj = namespace["NameClash"]()
+    runtime.add_sprite(sprite_obj)
+    try:
+        sprite_obj.run()
+        runtime.green_flag()
+        for _ in range(8):
+            runtime.step()
+            time.sleep(0.003)
+        # 运行不崩溃 + 同名变量与方法都完好（'int' object is not callable）
+        assert callable(getattr(sprite_obj, "链接测试", None)), \
+            "同名自制积木方法必须可调用"
+        attr = sprite.variable_attrs.get("链接测试")
+        assert getattr(sprite_obj, attr) == 42, "同名变量应正常写入"
+    finally:
+        runtime.running = False
+        runtime.shutdown()
+
+    print("  [PASS] 变量与自制积木同名通过")
+    return True
+
+
+def test_roundtrip_preserves_metadata_and_names():
+    """roundtrip-sb3：造型/资产/变量名/parent 链不得丢失"""
+    print("[测试109] roundtrip 保真（造型/变量名/parent）")
+
+    import json
+    import zipfile
+
+    from converter import ScratchConverter
+
+    svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+           b'<rect width="16" height="16" fill="#3b7ddd"/></svg>')
+    costumes = [
+        {"assetId": "aaa1", "name": "造型1", "md5ext": "aaa1.svg",
+         "dataFormat": "svg", "bitmapResolution": 1,
+         "rotationCenterX": 8, "rotationCenterY": 8},
+        {"assetId": "bbb2", "name": "造型2", "md5ext": "bbb2.svg",
+         "dataFormat": "svg", "bitmapResolution": 1,
+         "rotationCenterX": 8, "rotationCenterY": 8},
+    ]
+    project = make_project({
+        "b1": block("event_whenflagclicked", "b2", None, top_level=True),
+        # 表达式块：parent 链必须在回写时补全
+        "b2": block("data_setvariableto", None, "b1",
+                    inputs={"VALUE": [3, "sum", [4, "0"]]},
+                    fields={"VARIABLE": ["默认值-<>不成立", "v1"]}),
+        "sum": block("operator_add", None, "b2",
+                     {"NUM1": [1, [4, "1"]], "NUM2": [1, [4, "2"]]}),
+    }, name="Meta")
+    target = project["targets"][0]
+    target["variables"] = {"v1": ["默认值-<>不成立", 0]}
+    target["costumes"] = costumes
+    target["size"] = 75
+    target["currentCostume"] = 1
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "meta.sb3")
+        with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("project.json",
+                        json.dumps(project, ensure_ascii=False))
+            zf.writestr("aaa1.svg", svg)
+            zf.writestr("bbb2.svg", svg)
+
+        out = os.path.join(tmp, "meta_rt.sb3")
+        ScratchConverter().roundtrip_scratch(src, out)
+
+        with zipfile.ZipFile(out) as zf:
+            names = zf.namelist()
+            assert "aaa1.svg" in names and "bbb2.svg" in names, \
+                f"造型资产必须写入产物: {names}"
+            restored = json.loads(zf.read("project.json"))
+
+    rtarget = next(t for t in restored["targets"] if not t.get("isStage"))
+    assert len(rtarget["costumes"]) == 2, f"造型丢失: {rtarget['costumes']}"
+    assert rtarget["size"] == 75, f"size 失真: {rtarget['size']}"
+    assert rtarget["currentCostume"] == 1, \
+        f"currentCostume 失真: {rtarget['currentCostume']}"
+    var_names = [v[0] for v in (rtarget.get("variables") or {}).values()]
+    assert var_names == ["默认值-<>不成立"], \
+        f"变量名应原样保留且不重复: {var_names}"
+
+    orphans = [bid for bid, blk in (rtarget.get("blocks") or {}).items()
+               if blk.get("parent") is None and not blk.get("topLevel")]
+    assert not orphans, f"存在 parent=null 的非顶层块: {orphans[:5]}"
+
+    print("  [PASS] roundtrip 保真通过")
+    return True
+
+
 TESTS = [
     test_variable_shadowing_fidelity,
     test_scheduler_fairness_with_clones,
@@ -1146,4 +1381,7 @@ TESTS = [
     test_bundle_output_layout,
     test_asset_preload_and_scale_caps,
     test_broadcast_input_order,
+    test_boolean_empty_input_defaults_false,
+    test_variable_name_collides_with_procedure,
+    test_roundtrip_preserves_metadata_and_names,
 ]

@@ -292,6 +292,21 @@ class ScratchConverter:
             project = self._parse_dsl_project(code)
         return write_scratch_project(project)
 
+    def _read_sb3_assets(self, sb3_path: str) -> dict:
+        """读取 .sb3 里的造型/声音资源（roundtrip 需原样带入产物）"""
+        if not sb3_path.endswith('.sb3'):
+            return {}
+        assets = {}
+        try:
+            with zipfile.ZipFile(sb3_path, 'r') as zf:
+                for name in zf.namelist():
+                    if name.endswith('/') or name == 'project.json':
+                        continue
+                    assets[os.path.basename(name)] = zf.read(name)
+        except (OSError, zipfile.BadZipFile) as error:
+            print(f"  [警告] 资源读取失败: {error}")
+        return assets
+
     def roundtrip_scratch(self, sb3_path: str, output_sb3_path: str) -> dict:
         """
         Scratch -> Python -> Scratch 往返转换
@@ -327,9 +342,10 @@ class ScratchConverter:
         # 转换回Scratch JSON
         restored_json = write_scratch_project(restored_project)
 
-        # 保存
+        # 保存（资产从原 sb3 原样带入，否则产物里造型引用悬空）
         if output_sb3_path:
-            self._write_sb3(restored_json, output_sb3_path)
+            self._write_sb3(restored_json, output_sb3_path,
+                            assets=self._read_sb3_assets(sb3_path))
             print(f"  往返转换完成: {output_sb3_path}")
 
         return restored_json

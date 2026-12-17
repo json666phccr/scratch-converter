@@ -17,6 +17,10 @@ from ir import (
     make_list_access, make_list_length, make_list_contains,
     sanitize_name,
 )
+from runtime_code import (
+    EVENT_METHOD_NAMES, EVENT_METHOD_PREFIXES, SPRITE_METHOD_NAMES,
+    safe_procedure_method,
+)
 
 
 class ScratchBlockRaw:
@@ -268,10 +272,45 @@ class ScratchParser:
         self.current_var_ids: Dict[str, str] = {}
         self.current_list_names: Dict[str, str] = {}
         self.current_list_ids: Dict[str, str] = {}
+        # 未预登记引用的兜底属性名：按名字缓存并做唯一化，
+        # 避免 a<> 和 a- 清洗后撞成同一个属性
+        self._fallback_var_attrs: Dict[str, str] = {}
+        self._fallback_list_attrs: Dict[str, str] = {}
+        self._used_attrs: set = set()
+
+    @staticmethod
+    def _procedure_method_names(blocks: Any) -> set:
+        """预扫描自制积木的方法名（与 python_generator 的方法命名对齐）。
+
+        Scratch 里变量与自制积木是两个命名空间，可以同名；但生成的
+        Python 中 ``self.x = 1`` 会覆盖 ``def x``，所以变量属性必须
+        避开本角色（全局变量需避开所有角色）的自制积木方法名。
+        """
+        names: set = set()
+        if not isinstance(blocks, dict):
+            return names
+        for data in blocks.values():
+            if not isinstance(data, dict) \
+                    or data.get('opcode') != 'procedures_definition':
+                continue
+            proccode = (data.get('mutation') or {}).get('proccode')
+            if not proccode:
+                custom = (data.get('inputs') or {}).get('custom_block') or []
+                proto = (blocks.get(custom[1])
+                         if len(custom) > 1 and isinstance(custom[1], str)
+                         else None)
+                if isinstance(proto, dict):
+                    proccode = (proto.get('mutation') or {}).get('proccode')
+            base = proccode_to_name(proccode or 'procedure')
+            names.add(base)
+            names.add(safe_procedure_method(sanitize_name(base, 'proc')))
+        return names
 
     # 与运行时角色属性/方法重名的变量必须换属性名，否则会覆盖
-    # answer/x/y/size 等 Scratch 内置属性，或遮蔽同名方法
-    RESERVED_ATTRS = {
+    # answer/x/y/size 等 Scratch 内置属性，或遮蔽同名方法。
+    # 运行时方法/实例属性名从 SPRITE_BASE 模板动态收集（SPRITE_METHOD_NAMES /
+    # SPRITE_INSTANCE_ATTRS），模板新增方法后这里自动跟上，不再漏名。
+    RESERVED_ATTRS = frozenset({
         'answer', 'mouse_x', 'mouse_y', 'mouse_down', 'timer', 'loudness',
         'days_since_2000',
         'move', 'turn_right', 'turn_left', 'goto_xy', 'goto_random',
@@ -284,11 +323,16 @@ class ScratchParser:
         'wait', 'wait_until', 'stop', 'stop_all', 'create_clone',
         'delete_this_clone', 'ask_and_wait', 'reset_timer',
         'broadcast', 'broadcast_and_wait', 'extension', 'run',
-    }
+    }) | SPRITE_METHOD_NAMES | {'run'}
+    # 事件处理方法名：when_*/while_*/every_* 前缀与两个不带前缀的扩展帽子
+    RESERVED_PREFIXES = EVENT_METHOD_PREFIXES
+    RESERVED_EVENT_NAMES = EVENT_METHOD_NAMES
 
     @classmethod
     def _safe_attr(cls, attr: str, prefix: str) -> str:
-        if attr in cls.RESERVED_ATTRS:
+        if attr in cls.RESERVED_ATTRS \
+                or attr in cls.RESERVED_EVENT_NAMES \
+                or attr.startswith(cls.RESERVED_PREFIXES):
             return f"{prefix}_{attr}"
         return attr
 
@@ -323,7 +367,16 @@ class ScratchParser:
             return self.current_var_names[name]
         if name in self.global_var_names:
             return self.global_var_names[name]
-        return self._safe_attr(sanitize_name(name, 'var'), 'var')
+        # 兜底（引用了未声明的变量）：按名字缓存 + 唯一化，
+        # 同名引用拿到同一个属性，不同名字清洗撞车时自动错开
+        if name in self._fallback_var_attrs:
+            return self._fallback_var_attrs[name]
+        attr = self._unique_attr(
+            self._safe_attr(sanitize_name(name, 'var'), 'var'),
+            self._used_attrs, 'var')
+        self._used_attrs.add(attr)
+        self._fallback_var_attrs[name] = attr
+        return attr
 
     def _list_attr(self, name: str, list_id: str = '') -> str:
         key = str(list_id or '')
@@ -335,7 +388,14 @@ class ScratchParser:
             return self.current_list_names[name]
         if name in self.global_list_names:
             return self.global_list_names[name]
-        return self._safe_attr(sanitize_name(name, 'lst'), 'lst')
+        if name in self._fallback_list_attrs:
+            return self._fallback_list_attrs[name]
+        attr = self._unique_attr(
+            self._safe_attr(sanitize_name(name, 'lst'), 'lst'),
+            self._used_attrs, 'lst')
+        self._used_attrs.add(attr)
+        self._fallback_list_attrs[name] = attr
+        return attr
 
     def _extension_namespace(self, opcode: str) -> Optional[str]:
         prefix = opcode.split('_', 1)[0]
@@ -426,16 +486,23 @@ class ScratchParser:
 
         舞台变量就是Scratch全局变量。正常情况下属性名就是清洗后的变量名；
         只有多个名字清洗后撞车时才加前缀，保证GLOBALS键唯一。
+
+        全局变量通过 ``self.<属性名>`` 在每个角色上读写，属性名必须避开
+        所有角色的自制积木方法名（本角色自不必说，跨角色同名方法也会
+        遮蔽实例属性查找）与运行时方法名。
         """
         self.global_var_names = {}
         self.global_var_ids = {}
         self.global_list_names = {}
         self.global_list_ids = {}
-        stage = next((target for target in json_data.get('targets', [])
+        targets = json_data.get('targets', [])
+        stage = next((target for target in targets
                       if target.get('isStage')), None)
         if stage is None:
             return
         used = set()
+        for target in targets:
+            used |= self._procedure_method_names(target.get('blocks'))
         for var_id, var_data in (stage.get('variables') or {}).items():
             if not isinstance(var_data, list) or not var_data:
                 continue
@@ -456,6 +523,7 @@ class ScratchParser:
             used.add(attr)
             self.global_list_names[name] = attr
             self.global_list_ids[str(list_id)] = attr
+        self._used_attrs |= used
 
     def parse_project(self, json_data: Dict) -> ProjectIR:
         """解析整个Scratch项目"""
@@ -509,6 +577,8 @@ class ScratchParser:
 
         # 变量/列表属性名：舞台用预计算的全局映射，角色本地变量可与全局重名，
         # 重名时给本地变量加前缀，引用按变量ID区分，保证读写到正确的变量。
+        # 本地变量/列表是实例属性，必须避开本角色自制积木方法名——
+        # Scratch 中变量与自制积木可同名，Python 中实例赋值会覆盖同名方法。
         if sprite.is_stage:
             sprite.variable_attrs = dict(self.global_var_names)
             sprite.variable_id_attrs = dict(self.global_var_ids)
@@ -517,6 +587,7 @@ class ScratchParser:
         else:
             used = set(self.global_var_ids.values()) \
                 | set(self.global_list_ids.values())
+            used |= self._procedure_method_names(data.get('blocks'))
             for var_id, var_data in data.get('variables', {}).items():
                 if not isinstance(var_data, list) or not var_data:
                     continue
@@ -537,6 +608,7 @@ class ScratchParser:
                 used.add(attr)
                 sprite.list_attrs[name] = attr
                 sprite.list_id_attrs[str(list_id)] = attr
+            self._used_attrs |= used
         self.current_var_names = sprite.variable_attrs
         self.current_var_ids = sprite.variable_id_attrs
         self.current_list_names = sprite.list_attrs
@@ -1214,10 +1286,14 @@ class ScratchParser:
         return self._parse_input_value(raw.inputs[input_id], default)
 
     def parse_boolean_input(self, raw: ScratchBlockRaw, input_name: str) -> Expr:
-        """解析布尔输入"""
+        """解析布尔输入
+
+        缺输入/空输入按 false 处理（scratch-vm 的 Cast.toBoolean(undefined)
+        为 false）：not(空) = true，or(空,空) = false，and(空,空) = false。
+        """
         if input_name not in raw.inputs:
-            return make_boolean(True)
-        return self._parse_input_value(raw.inputs[input_name], True)
+            return make_boolean(False)
+        return self._parse_input_value(raw.inputs[input_name], False)
 
     @staticmethod
     def _menu_text_from_block(block: ScratchBlockRaw,

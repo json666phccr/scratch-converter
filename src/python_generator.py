@@ -20,7 +20,8 @@ from ir import (
 )
 from runtime_code import (
     RUNTIME_HELPERS, RUNTIME_EXTENSIONS, RUNTIME_CLASS, SPRITE_BASE,
-    assemble_extensions, extension_registrations_source,
+    SPRITE_INSTANCE_ATTRS, SPRITE_METHOD_NAMES, assemble_extensions,
+    extension_registrations_source, safe_procedure_method,
 )
 
 
@@ -64,6 +65,77 @@ def _dict_literal(mapping):
     parts = [f"{key!r}: {_json_literal(value)}"
              for key, value in mapping.items()]
     return "{" + ", ".join(parts) + "}"
+
+
+_VAR_STATEMENT_TYPES = {BlockType.SET_VARIABLE, BlockType.CHANGE_VARIABLE}
+_LIST_STATEMENT_TYPES = {
+    BlockType.ADD_TO_LIST, BlockType.DELETE_FROM_LIST,
+    BlockType.DELETE_ALL_FROM_LIST, BlockType.INSERT_IN_LIST,
+    BlockType.REPLACE_IN_LIST,
+}
+_LIST_EXPRESSION_TYPES = {
+    ExprType.LIST_ACCESS, ExprType.ITEM_OF_LIST, ExprType.ITEM_NUMBER_OF_LIST,
+    ExprType.LENGTH_OF_LIST, ExprType.LIST_CONTAINS,
+}
+
+
+def _instance_attr_names(sprite: SpriteIR) -> Set[str]:
+    """收集生成代码里会读写的实例属性名（变量/列表的 Python 属性）
+
+    自制积木方法名必须避开这些名字：``self.<属性> = ...`` 会遮蔽同名
+    方法（调用报 'int' object is not callable）。属性名解析规则与
+    生成语句/表达式保持一致（extra['attr'] 优先，否则按名字清洗），
+    覆盖通用模式里只出现在语句中、未登记进 variables 的变量。
+    """
+    names: Set[str] = set()
+    for mapping in (sprite.variable_attrs, sprite.list_attrs):
+        names.update(str(attr) for attr in mapping.values())
+    for name in sprite.variables:
+        names.add(str(sprite.variable_attrs.get(name)
+                      or sanitize_name(name, 'var')))
+    for name in sprite.lists:
+        names.add(str(sprite.list_attrs.get(name)
+                      or sanitize_name(name, 'lst')))
+
+    def add(name, extra, kind):
+        names.add(str((extra or {}).get('attr')
+                      or sanitize_name(str(name or kind), kind)))
+
+    def walk_expr(expr):
+        if expr is None:
+            return
+        if expr.type == ExprType.VARIABLE:
+            add(expr.name, expr.extra, 'var')
+        elif expr.type in _LIST_EXPRESSION_TYPES:
+            add(expr.name, expr.extra, 'lst')
+        for child in (expr.left, expr.right):
+            walk_expr(child)
+        for child in list(expr.children or []) + list(expr.args or []):
+            walk_expr(child)
+        for value in (expr.extra or {}).values():
+            _walk_container(value, walk_expr, set())
+
+    seen = set()
+    stack = list(sprite.statements)
+    while stack:
+        stmt = stack.pop()
+        if stmt is None or id(stmt) in seen:
+            continue
+        seen.add(id(stmt))
+        extra = stmt.extra or {}
+        if stmt.type in _VAR_STATEMENT_TYPES:
+            add(extra.get('name'), extra, 'var')
+        elif stmt.type in _LIST_STATEMENT_TYPES:
+            add(extra.get('name'), extra, 'lst')
+        for expr in (stmt.value, stmt.condition, stmt.target, stmt.expr):
+            walk_expr(expr)
+        for value in extra.values():
+            _walk_container(value, walk_expr, set())
+        stack.extend(stmt.body)
+        stack.extend(stmt.else_body)
+        if stmt.next is not None:
+            stack.append(stmt.next)
+    return names
 
 
 class PythonGenerator:
@@ -412,14 +484,24 @@ class PythonGenerator:
     # ===================== 自制积木命名 =====================
 
     def _build_procedure_names(self, sprite: SpriteIR):
-        """为每个自制积木生成唯一方法名，并建立proccode -> 方法名映射"""
+        """为每个自制积木生成唯一方法名，并建立proccode -> 方法名映射
+
+        方法名必须避开：运行时方法/实例属性（否则 def 被 __init__ 的
+        同名实例属性遮蔽，调用报 'int' object is not callable）、事件
+        处理方法名（否则重复 def）、全局变量属性与本角色变量/列表属性
+        （反向方向：Python 手写工程里变量属性先于方法名确定）。
+        """
         self.procedure_names = {}
-        used = set()
+        used = set(SPRITE_METHOD_NAMES) | set(SPRITE_INSTANCE_ATTRS) \
+            | set(self.global_names)
+        used |= _instance_attr_names(sprite)
+        used.add('run')
         for stmt in sprite.statements:
             if stmt.type != BlockType.PROCEDURE_DEFINE:
                 continue
             key = stmt.extra.get('proccode') or stmt.extra.get('name') or 'procedure'
-            base = sanitize_name(stmt.extra.get('name') or 'procedure', 'proc')
+            base = safe_procedure_method(
+                sanitize_name(stmt.extra.get('name') or 'procedure', 'proc'))
             name = base
             index = 2
             while name in used:
@@ -440,6 +522,11 @@ class PythonGenerator:
         proccode = stmt.extra.get('proccode')
         if proccode and proccode in self.procedure_names:
             return self.procedure_names[proccode]
+        # 无 proccode 的调用/定义（通用模式）按 IR 名字查映射：
+        # 方法名可能因与变量属性重名被改写（如 foo -> foo_2）
+        name = stmt.extra.get('name')
+        if name and name in self.procedure_names:
+            return self.procedure_names[name]
         return (stmt.extra.get('python_name') or
                 sanitize_name(stmt.extra.get('name') or 'procedure', 'proc'))
 
@@ -678,21 +765,31 @@ class PythonGenerator:
             lines.append("        self.is_stage = True")
         lines.append(f"        self.rotation_style = {sprite.rotation_style!r}")
         lines.append(f"        self.draggable = {bool(sprite.draggable)!r}")
-        costumes = [
-            {
-                'name': costume.get('name', ''),
-                'md5ext': costume.get('md5ext', ''),
-                'dataFormat': costume.get('dataFormat', ''),
-                'rotationCenterX': costume.get('rotationCenterX'),
-                'rotationCenterY': costume.get('rotationCenterY'),
-            }
-            for costume in sprite.costumes
-        ]
+        # 造型/声音元数据必须完整携带（含 assetId）：反向解析靠它写回
+        # sb3，缺 assetId 或字段会导致往返转换丢失造型
+        costumes = []
+        for costume in sprite.costumes:
+            entry = dict(costume)
+            entry.setdefault('name', '')
+            entry.setdefault('md5ext', '')
+            entry.setdefault('dataFormat', '')
+            entry.setdefault('rotationCenterX', None)
+            entry.setdefault('rotationCenterY', None)
+            entry.setdefault('assetId',
+                             str(entry.get('md5ext', '')).rsplit('.', 1)[0])
+            costumes.append(entry)
         lines.append(f"        self.costumes = {costumes!r}")
-        sounds = [
-            {'name': sound.get('name', ''), 'md5ext': sound.get('md5ext', '')}
-            for sound in sprite.sounds
-        ]
+        sounds = []
+        for sound in sprite.sounds:
+            entry = dict(sound)
+            entry.setdefault('name', '')
+            entry.setdefault('md5ext', '')
+            entry.setdefault('assetId',
+                             str(entry.get('md5ext', '')).rsplit('.', 1)[0])
+            entry.setdefault('dataFormat', entry.get('dataFormat') or 'wav')
+            entry.setdefault('rate', 44100)
+            entry.setdefault('sampleCount', 0)
+            sounds.append(entry)
         lines.append(f"        self.sounds = {sounds!r}")
         lines.append(f"        self.costume_number = {sprite.current_costume + 1}")
         if costumes:

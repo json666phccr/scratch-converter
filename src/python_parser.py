@@ -56,6 +56,29 @@ class PythonParser:
         # 模块级 GLOBALS（全局变量/列表的初始值）与当前类声明的 GLOBAL_NAMES
         self._global_values: Dict[str, Any] = {}
         self._defined_procedures: Set[str] = set()
+        # VAR_ATTRS/LIST_ATTRS 反查表：生成代码里变量以属性名出现，
+        # 反向解析必须还原成原始 Scratch 名（hide_variable('原名') 传的是原名）
+        self._attr_to_var: Dict[str, str] = {}
+        self._attr_to_list: Dict[str, str] = {}
+
+    def _var_name(self, attr: str) -> str:
+        """生成代码里的变量属性名 -> 原始 Scratch 变量名"""
+        return self._attr_to_var.get(attr, attr)
+
+    def _list_name(self, attr: str) -> str:
+        """生成代码里的列表属性名 -> 原始 Scratch 列表名"""
+        return self._attr_to_list.get(attr, attr)
+
+    def _is_list_attr(self, attr: str) -> bool:
+        if attr in self._attr_to_list or attr in self.sprite.global_list_names:
+            return True
+        return self._list_name(attr) in self.sprite.lists
+
+    def _is_var_attr(self, attr: str) -> bool:
+        if attr in self._attr_to_var \
+                or attr in self.sprite.global_variable_names:
+            return True
+        return self._var_name(attr) in self.sprite.variables
 
     def parse_code(self, code: str, sprite_name: str = "Sprite") -> SpriteIR:
         """解析Python代码为SpriteIR"""
@@ -65,6 +88,8 @@ class PythonParser:
         self._procedure_meta = {}
         self._defined_procedures = set()
         self._global_values = {}
+        self._attr_to_var = {}
+        self._attr_to_list = {}
 
         try:
             tree = ast.parse(code)
@@ -103,6 +128,17 @@ class PythonParser:
                     break
 
         if target_class is not None:
+            # VAR_ATTRS/LIST_ATTRS：生成代码里变量以属性名出现（含被改名的），
+            # 反向解析需还原为原始 Scratch 名。其他角色类（如 Stage）携带的
+            # 映射作为全局兜底，保证 self.<全局属性> 也还原成功；
+            # 同名属性冲突时目标类的映射优先。
+            self._attr_to_var = {}
+            self._attr_to_list = {}
+            for cls in classes:
+                if cls is target_class:
+                    continue
+                self._absorb_attr_maps(cls, overwrite=False)
+            self._absorb_attr_maps(target_class, overwrite=True)
             self._parse_class(target_class)
             self._pad_procedure_calls()
             # 未显式指定精灵名时，使用代码中的类名，避免Python->Scratch丢失精灵名
@@ -114,6 +150,26 @@ class PythonParser:
                     self._parse_top_function(node)
 
         return self.sprite
+
+    def _absorb_attr_maps(self, cls: ast.ClassDef, overwrite: bool) -> None:
+        """读取类属性 VAR_ATTRS/LIST_ATTRS（{原名: 属性名}）建反查表"""
+        for item in cls.body:
+            if not (isinstance(item, ast.Assign) and len(item.targets) == 1
+                    and isinstance(item.targets[0], ast.Name)):
+                continue
+            target_map = {
+                'VAR_ATTRS': self._attr_to_var,
+                'LIST_ATTRS': self._attr_to_list,
+            }.get(item.targets[0].id)
+            if target_map is None:
+                continue
+            value = self._eval_expr(item.value)
+            if not isinstance(value, dict):
+                continue
+            for name, attr in value.items():
+                key = str(attr)
+                if overwrite or key not in target_map:
+                    target_map[key] = str(name)
 
     def _pad_procedure_calls(self):
         """给调用补参数，并补全TurboWarp的proccode/argumentids/warp元数据"""
@@ -268,17 +324,25 @@ class PythonParser:
                         if target.value.id == 'self':
                             attr = target.id if hasattr(target, 'id') else target.attr
                             value = self._eval_expr(stmt.value)
-                            if attr in self.INTERNAL_ATTRS or attr in self.BUILTIN_ATTRS:
+                            if attr in self.INTERNAL_ATTRS:
+                                continue
+                            if self._capture_sprite_meta(attr, value):
                                 continue
                             if attr in self.sprite.global_variable_names \
                                     or attr in self.sprite.global_list_names:
                                 continue
                             if isinstance(value, (int, float)):
-                                self.sprite.variables[attr] = value
+                                name = self._var_name(attr)
+                                self.sprite.variables[name] = value
+                                self.sprite.variable_attrs[name] = attr
                             elif isinstance(value, str):
-                                self.sprite.variables[attr] = value
+                                name = self._var_name(attr)
+                                self.sprite.variables[name] = value
+                                self.sprite.variable_attrs[name] = attr
                             elif isinstance(value, list):
-                                self.sprite.lists[attr] = value
+                                name = self._list_name(attr)
+                                self.sprite.lists[name] = value
+                                self.sprite.list_attrs[name] = attr
 
             elif isinstance(stmt, ast.Expr):
                 if isinstance(stmt.value, ast.Call):
@@ -286,6 +350,39 @@ class PythonParser:
                     if isinstance(func, ast.Attribute):
                         if func.attr == '__init__':
                             pass  # super().__init__()
+
+    def _capture_sprite_meta(self, attr: str, value: Any) -> bool:
+        """__init__ 里的造型/位置/大小等元数据赋值还原到 SpriteIR
+
+        这些属性名在 BUILTIN_ATTRS 里，不能当用户变量；丢弃会让
+        roundtrip 丢失造型、size、当前造型等信息。
+        """
+        sprite = self.sprite
+        if attr == 'x' and isinstance(value, (int, float)):
+            sprite.x = value
+        elif attr == 'y' and isinstance(value, (int, float)):
+            sprite.y = value
+        elif attr == 'direction' and isinstance(value, (int, float)):
+            sprite.direction = value
+        elif attr == 'visible' and isinstance(value, bool):
+            sprite.visible = value
+        elif attr == 'size' and isinstance(value, (int, float)):
+            sprite.size = value
+        elif attr == 'draggable' and isinstance(value, bool):
+            sprite.draggable = value
+        elif attr == 'rotation_style' and isinstance(value, str):
+            sprite.rotation_style = value
+        elif attr == 'is_stage' and value is True:
+            sprite.is_stage = True
+        elif attr == 'costumes' and isinstance(value, list):
+            sprite.costumes = [item for item in value if isinstance(item, dict)]
+        elif attr == 'sounds' and isinstance(value, list):
+            sprite.sounds = [item for item in value if isinstance(item, dict)]
+        elif attr == 'costume_number' and isinstance(value, (int, float)):
+            sprite.current_costume = max(0, int(value) - 1)
+        else:
+            return attr in self.BUILTIN_ATTRS
+        return True
 
     def _collect_condition_hats(self, node: ast.FunctionDef):
         """从 run() 里恢复“当计时器/响度 > 值”帽子的阈值"""
@@ -478,9 +575,8 @@ class PythonParser:
         """从 self.<list> 节点中取出列表名（局部列表或舞台全局列表）"""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
                 and node.value.id == 'self' \
-                and (node.attr in self.sprite.lists
-                     or node.attr in self.sprite.global_list_names):
-            return node.attr
+                and self._is_list_attr(node.attr):
+            return self._list_name(node.attr)
         return None
 
     def _parse_delete(self, node: ast.Delete) -> Optional[Statement]:
@@ -493,7 +589,9 @@ class PythonParser:
             if list_name:
                 index = self._normalize_index(self._parse_expr_to_ir(target.slice))
                 return Statement(type=BlockType.DELETE_FROM_LIST, value=index,
-                                 extra={'name': list_name})
+                                 extra={'name': list_name,
+                                        'attr': getattr(target.value, 'attr',
+                                                        list_name)})
         return None
 
     def _parse_expr_statement(self, node: ast.Expr) -> Optional[Statement]:
@@ -549,19 +647,23 @@ class PythonParser:
         if isinstance(func, ast.Attribute):
             list_name = self._list_name_from_node(func.value)
             if list_name:
+                list_attr = getattr(func.value, 'attr', list_name)
                 if func.attr == 'append':
                     item = self._parse_expr_to_ir(call.args[0]) if call.args else make_string('')
                     return Statement(type=BlockType.ADD_TO_LIST, value=item,
-                                     extra={'name': list_name})
+                                     extra={'name': list_name,
+                                            'attr': list_attr})
                 elif func.attr == 'insert':
                     index = self._parse_expr_to_ir(call.args[0]) if call.args else make_number(1)
                     item = self._parse_expr_to_ir(call.args[1]) if len(call.args) > 1 else make_string('')
                     return Statement(type=BlockType.INSERT_IN_LIST,
                                      value=self._normalize_index(index),
-                                     extra={'name': list_name, 'item': item})
+                                     extra={'name': list_name, 'item': item,
+                                            'attr': list_attr})
                 elif func.attr == 'clear':
                     return Statement(type=BlockType.DELETE_ALL_FROM_LIST,
-                                     extra={'name': list_name})
+                                     extra={'name': list_name,
+                                            'attr': list_attr})
 
         # 等待直到条件成立: self.wait_until(lambda: _sc_bool(cond))
         if func_name == 'wait_until' and call.args \
@@ -575,13 +677,17 @@ class PythonParser:
             if list_name:
                 return Statement(type=BlockType.DELETE_FROM_LIST,
                                  value=self._parse_expr_to_ir(call.args[1]),
-                                 extra={'name': list_name})
+                                 extra={'name': list_name,
+                                        'attr': getattr(call.args[0], 'attr',
+                                                        list_name)})
         if func_name == '_sc_list_insert' and len(call.args) >= 3:
             list_name = self._list_name_from_node(call.args[0])
             if list_name:
                 return Statement(type=BlockType.INSERT_IN_LIST,
                                  value=self._parse_expr_to_ir(call.args[1]),
                                  extra={'name': list_name,
+                                        'attr': getattr(call.args[0], 'attr',
+                                                        list_name),
                                         'item': self._parse_expr_to_ir(call.args[2])})
         if func_name == '_sc_list_replace' and len(call.args) >= 3:
             list_name = self._list_name_from_node(call.args[0])
@@ -589,6 +695,8 @@ class PythonParser:
                 return Statement(type=BlockType.REPLACE_IN_LIST,
                                  value=self._parse_expr_to_ir(call.args[1]),
                                  extra={'name': list_name,
+                                        'attr': getattr(call.args[0], 'attr',
+                                                        list_name),
                                         'item': self._parse_expr_to_ir(call.args[2])})
 
         # 映射到Scratch块
@@ -853,18 +961,19 @@ class PythonParser:
         elif isinstance(target, ast.Attribute):
             if isinstance(target.value, ast.Name) and target.value.id == 'self':
                 attr = target.attr
+                name = self._var_name(attr)
                 # self.var = _sc_add(self.var, delta) -> 将变量增加delta
                 delta = self._self_add_delta(node.value, attr)
                 if delta is not None:
                     return Statement(
                         type=BlockType.CHANGE_VARIABLE,
-                        extra={'name': attr},
+                        extra={'name': name, 'attr': attr},
                         value=self._parse_expr_to_ir(delta)
                     )
                 value = self._parse_expr_to_ir(node.value)
                 return Statement(
                     type=BlockType.SET_VARIABLE,
-                    extra={'name': attr},
+                    extra={'name': name, 'attr': attr},
                     value=value
                 )
         elif isinstance(target, ast.Subscript):
@@ -874,7 +983,9 @@ class PythonParser:
                 index = self._normalize_index(self._parse_expr_to_ir(target.slice))
                 item = self._parse_expr_to_ir(node.value)
                 return Statement(type=BlockType.REPLACE_IN_LIST, value=index,
-                                 extra={'name': list_name, 'item': item})
+                                 extra={'name': list_name, 'item': item,
+                                        'attr': getattr(target.value, 'attr',
+                                                        list_name)})
 
         return None
 
@@ -894,7 +1005,7 @@ class PythonParser:
                 value = self._parse_expr_to_ir(node.value)
                 return Statement(
                     type=BlockType.CHANGE_VARIABLE,
-                    extra={'name': attr},
+                    extra={'name': self._var_name(attr), 'attr': attr},
                     value=value
                 )
 
@@ -1014,12 +1125,15 @@ class PythonParser:
 
         elif isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id == 'self':
-                if node.attr in self.sprite.lists \
-                        or node.attr in self.sprite.global_list_names:
-                    return Expr(ExprType.LIST_ACCESS, name=node.attr)
-                if node.attr in self.sprite.variables \
-                        or node.attr in self.sprite.global_variable_names:
-                    return make_variable(node.attr)
+                if self._is_list_attr(node.attr):
+                    expr = Expr(ExprType.LIST_ACCESS,
+                                name=self._list_name(node.attr))
+                    expr.extra['attr'] = node.attr
+                    return expr
+                if self._is_var_attr(node.attr):
+                    expr = make_variable(self._var_name(node.attr))
+                    expr.extra['attr'] = node.attr
+                    return expr
                 if node.attr == 'backdrop_number':
                     return make_property('_sprite_', 'backdrop #')
                 if node.attr == 'backdrop_name':
@@ -1236,8 +1350,11 @@ class PythonParser:
                     if isinstance(node.args[0], ast.Attribute) \
                             and isinstance(node.args[0].value, ast.Name) \
                             and node.args[0].value.id == 'self' \
-                            and node.args[0].attr in self.sprite.lists:
-                        return Expr(ExprType.LENGTH_OF_LIST, name=node.args[0].attr)
+                            and self._is_list_attr(node.args[0].attr):
+                        expr = Expr(ExprType.LENGTH_OF_LIST,
+                                    name=self._list_name(node.args[0].attr))
+                        expr.extra['attr'] = node.args[0].attr
+                        return expr
                     return Expr(ExprType.LENGTH_OF_STRING, right=args[0])
             elif func_name == 'str':
                 if args:
