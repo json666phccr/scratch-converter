@@ -408,31 +408,70 @@ class ScratchWriter:
         """将SpriteIR转换为Scratch目标JSON"""
         # 每个精灵必须从空的子块集合开始，否则会把上一个精灵的块重复写进来
         self.all_blocks = {}
+        used_vars, used_lists = self._collect_var_list_names(sprite.statements)
+        self._false_values_list = '__scpy_false_values'
+        reserved = used_lists | set(sprite.lists) | set(sprite.global_list_names or ())
+        list_ids = set((sprite.list_ids or {}).values())
+        while (self._false_values_list in reserved or
+               f'list_{self._false_values_list}' in list_ids):
+            self._false_values_list += '_'
+        self._needs_false_values = False
 
         blocks = {}
-        # 事件帽子排在前面，打开工程就能看到可运行的脚本；
-        # 自制积木定义放在后面，避免绿旗脚本被排到画布很下方。
-        layout = sorted(
-            sprite.statements,
-            key=lambda item: 0 if _is_hat_statement(item) else 1)
-        for index, stmt in enumerate(layout):
+        roots = []
+        for stmt in sorted(sprite.statements, key=lambda item: not _is_hat_statement(item)):
             block_dict = self.write_statement(stmt, None)
             blocks.update(block_dict)
-            # 顶层脚本（事件帽子/自制积木定义）必须带 topLevel 与坐标，
-            # 否则 Scratch/TurboWarp 会把它们当成孤儿块不显示。
-            top_id = next((bid for bid, data in block_dict.items()
-                           if data.get("topLevel")), None)
-            if top_id:
-                block_dict[top_id]["x"] = 50 + (index % 4) * 600
-                block_dict[top_id]["y"] = 50 + (index // 4) * 420
-        # 合并子堆栈中创建的块
+            roots.extend(bid for bid, data in block_dict.items()
+                         if data.get("topLevel"))
         blocks.update(self.all_blocks)
+        # 把绿旗和它直接调用的自制积木放在画布开头。
+        startup_calls = {}
+        flags = [bid for bid in roots if blocks[bid]['opcode'] == 'event_whenflagclicked']
+        for bid in flags:
+            current = blocks[bid]['next']
+            while current:
+                block = blocks[current]
+                if block['opcode'] == 'procedures_call':
+                    name = block['mutation']['proccode']
+                    startup_calls.setdefault(name, len(startup_calls))
+                current = block['next']
+
+        def layout_key(bid):
+            block = blocks[bid]
+            if block['opcode'] == 'event_whenflagclicked':
+                return (0, 0)
+            if block['opcode'] == 'procedures_definition':
+                prototype = blocks[block['inputs']['custom_block'][1]]
+                code = prototype['mutation']['proccode']
+                if code in startup_calls:
+                    return (1, startup_calls[code])
+                return (3, 0)
+            return (2, 0)
+
+        heights = [50] * 4
+        for index, bid in enumerate(sorted(roots, key=layout_key)):
+            column = index if index < 4 else min(range(4), key=heights.__getitem__)
+            block = blocks[bid]
+            block['x'] = 50 + column * 800
+            block['y'] = heights[column]
+            # 嵌套语句及报告积木也会增加脚本高度；不能使用固定行距。
+            pending = [bid]
+            seen = set()
+            while pending:
+                current = pending.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                child = blocks[current]
+                if child['next']:
+                    pending.append(child['next'])
+                pending.extend(ref for slot in child['inputs'].values() for ref in slot[1:]
+                               if isinstance(ref, str) and ref in blocks)
+            heights[column] += max(420, 64 * len(seen) + 100)
         # 统一重建 parent 指针：表达式块与子堆栈首块此前可能没有 parent，
         # 会造成工程里的块链断裂（Scratch/TurboWarp 依赖 parent 做块关系追踪）。
         self._recompute_parents(blocks)
-
-        # 收集脚本中引用但未在IR里声明的变量/列表，避免生成悬空引用
-        used_vars, used_lists = self._collect_var_list_names(sprite.statements)
 
         # 舞台全局变量/列表只应写在舞台上；角色侧引用它们时不要生成同名局部副本
         skip_vars = set() if sprite.is_stage \
@@ -469,6 +508,10 @@ class ScratchWriter:
             list_id = list_ids.get(name) or f"list_{name}"
             if list_id not in lists:
                 lists[list_id] = [name, []]
+
+        if self._needs_false_values:
+            lists[f'list_{self._false_values_list}'] = [
+                self._false_values_list, ['#', '#0', '#false']]
 
         # 构建广播字典
         broadcasts = {}
@@ -1168,15 +1211,41 @@ class ScratchWriter:
         if expr is None:
             return [1, None]
 
-        if expr.type == ExprType.BOOLEAN:
-            return [1, [10, "1" if expr.value else ""]]
-        if expr.type == ExprType.NUMBER:
-            return [1, [10, str(expr.value)]]
-        if expr.type == ExprType.STRING:
-            return [1, [10, expr.value]]
+        if expr.type in (ExprType.BOOLEAN, ExprType.NUMBER, ExprType.STRING):
+            value = expr.value
+            truth = (value.lower() not in ('', '0', 'false')
+                     if isinstance(value, str) else bool(value) and value == value)
+            equal = Expr(ExprType.EQUAL, left=Expr(ExprType.STRING, value='true'),
+                         right=Expr(ExprType.STRING, value='true' if truth else 'false'))
+            return [2, self.write_expression_block(equal)]
 
         block_id = self.write_expression_block(expr)
-        return [2, block_id]
+        block = self.all_blocks[block_id]
+        if block['opcode'] in {
+            'operator_equals', 'operator_lt', 'operator_gt', 'operator_and',
+            'operator_or', 'operator_not', 'operator_contains', 'data_listcontainsitem',
+            'sensing_touchingobject', 'sensing_touchingcolor', 'sensing_coloristouchingcolor',
+            'sensing_keypressed', 'sensing_mousedown', 'argument_reporter_boolean',
+        }:
+            return [2, block_id]
+
+        # 加前缀避免 Scratch 比较时把 "00"、空格等文本转成数字。
+        # 用列表成员判断只读取原报告器一次，避免重复调用有副作用的函数。
+        self._needs_false_values = True
+        join_id = self.new_block_id()
+        contains_id = self.new_block_id()
+        not_id = self.new_block_id()
+        for bid, opcode, inputs, fields in (
+            (join_id, 'operator_join', {'STRING1': [1, [10, '#']],
+             'STRING2': [3, block_id, [10, '']]}, {}),
+            (contains_id, 'data_listcontainsitem', {'ITEM': [3, join_id, [10, '']]},
+             {'LIST': [self._false_values_list, f'list_{self._false_values_list}']}),
+            (not_id, 'operator_not', {'OPERAND': [2, contains_id]}, {}),
+        ):
+            self.all_blocks[bid] = {'opcode': opcode, 'next': None, 'parent': None,
+                                    'inputs': inputs, 'fields': fields,
+                                    'shadow': False, 'topLevel': False}
+        return [2, not_id]
 
     def write_expression_block(self, expr: Expr) -> str:
         """将表达式写入Scratch块，返回块ID"""

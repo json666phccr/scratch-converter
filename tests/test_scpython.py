@@ -74,6 +74,36 @@ def _list_value(result, sprite_name, list_name):
 
 # ===================== 测试 =====================
 
+def test_scpython_boolean_slots():
+    with tempfile.TemporaryDirectory() as folder:
+        root = os.path.join(folder, 'demo')
+        _make_project(root, {'stage.scpy': '''
+init:
+    costumes = ["bg.svg"]
+    var flag = "00"
+    var score = 0
+
+when green_flag:
+    if flag and not False:
+        score += 1
+    flag = "false"
+    if flag:
+        score += 2
+'''}, assets={'bg.svg': _BG_SVG})
+        sb3 = _export(root)
+        with zipfile.ZipFile(sb3) as archive:
+            blocks = json.loads(archive.read('project.json'))['targets'][0]['blocks']
+        for bid, block in blocks.items():
+            for name, slot in block['inputs'].items():
+                if name == 'CONDITION' or block['opcode'] in ('operator_and', 'operator_not'):
+                    assert slot[0] == 2
+                    child = blocks[slot[1]]
+                    assert child['parent'] == bid
+                    assert child['opcode'] in ('operator_not', 'operator_and', 'operator_equals',
+                                               'data_listcontainsitem')
+        assert _run(sb3)['variables'][0]['variables']['score'] == 1
+
+
 def test_scpython_end_to_end():
     """SC-1 完整工程：init、变量、列表、宏、自制积木、广播、资产"""
     print("[测试95] ScPython 端到端导出与运行")
@@ -276,6 +306,39 @@ when green_flag:
 
     print("  [PASS] ScPython 自制积木递归通过")
     return True
+
+
+def test_scpython_layout_prioritizes_startup_and_spaces_long_stacks(tmp_path):
+    root = str(tmp_path / 'project')
+    large_body = '    score += 1\n' * 30
+    definitions = ''.join(f'def helper{i}():\n{large_body}\n' for i in range(5))
+    _make_project(root, {
+        'stage.scpy': _STAGE_MIN,
+        'Cat.scpy': ('init:\n    var score = 42\n\n' + definitions
+                     + 'def reset_all():\n    score = 0\n\n'
+                     + 'when green_flag:\n    reset_all()\n'),
+    }, assets={'bg.svg': _BG_SVG})
+    with zipfile.ZipFile(_export(root)) as archive:
+        sprite = json.loads(archive.read('project.json'))['targets'][1]
+    blocks = sprite['blocks']
+    roots = [block for block in blocks.values() if block['topLevel']]
+    flag = next(block for block in roots if block['opcode'] == 'event_whenflagclicked')
+    reset = next(block for block in roots if block['opcode'] == 'procedures_definition'
+                 and blocks[block['inputs']['custom_block'][1]]['mutation']['proccode']
+                 == 'reset_all')
+    assert (flag['x'], flag['y']) == (50, 50)
+    assert reset['y'] == flag['y'] and reset['x'] > flag['x']
+    assert blocks[flag['next']]['mutation']['proccode'] == 'reset_all'
+    assert ['score', 42] in sprite['variables'].values()
+    for x in {block['x'] for block in roots}:
+        column = sorted((block for block in roots if block['x'] == x),
+                        key=lambda block: block['y'])
+        for upper, lower in zip(column, column[1:]):
+            count, current = 1, upper['next']
+            while current:
+                count += 1
+                current = blocks[current]['next']
+            assert lower['y'] - upper['y'] >= 64 * count
 
 
 def test_scpython_break_continue():
