@@ -1,6 +1,6 @@
 # Scratch 3.0 <-> Python 双向转换器
 
-> 版本 **0.15.0** · [MIT License](LICENSE)
+> 版本 **0.16.0** · [MIT License](LICENSE)
 
 一个强大的 Scratch 3.0 与 Python 之间的双向转换工具，支持**一比一对应**的转换，同时支持高级 Python 语法。
 
@@ -164,11 +164,14 @@ python -m scratch_vm game.sb3 --debug --break-if "var('分数') > 10" --watch "v
 | `--break-opcode OP` | 按 opcode 设断点，可逗号分隔或重复指定 |
 | `--break-sprite NAME` | 按角色名设断点（克隆体写作 `名字#clone`） |
 | `--break-block ID` | 按 block id 设断点 |
-| `--break-if EXPR` | 条件断点，可用 `sprite`/`runtime`/`frame`/`var()`/`lst()` |
+| `--break-if EXPR` | 只读条件断点，可用 `sprite`（角色名）、`frame`、`opcode`、`block_id`、`thread`、`var()`、`lst()`、`len()` |
 | `--watch EXPR` | watch 表达式，退出前可反复查看 |
 | `--no-overlay` | 关闭窗口内可视化面板 |
 | `--stats` | 退出时打印执行统计 |
 | `--dump-vars` | 退出时打印变量/列表 |
+| `--extension FILE` | 显式加载可信的本地 Python 扩展（可重复，非沙箱） |
+
+扩展 API、步进语义及限制见 [Scratch 调试 VM 第二版](docs/scratch-vm-debug-v2.md)。
 
 ### 交互命令
 
@@ -179,8 +182,11 @@ python -m scratch_vm game.sb3 --debug --break-if "var('分数') > 10" --watch "v
 | `help` | `h` | 命令列表 |
 | `continue` | `c` | 继续运行 |
 | `pause` | `p` | 暂停 |
-| `step` | `s` | 单步一个积木 |
-| `frame` | `sf` | 单步一帧 |
+| `step` | `s` | 单步并进入自制积木 |
+| `next` | `n` | 步过自制积木调用 |
+| `out` | | 运行至当前自制积木返回 |
+| `where` | | 查看暂停状态及积木位置 |
+| `frame` | `sf` | 放行至下一帧的首个可用积木边界 |
 | `trace [n]` | `t` | 最近 n 条执行记录 |
 | `stack` | `bt` | 所有线程的调用栈 |
 | `threads` | `th` | 活动线程列表 |

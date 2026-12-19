@@ -87,8 +87,7 @@ class DebugOverlay:
         lines = []
         debug = self.debug
         runtime = self.runtime
-        paused = bool(debug and debug.paused)
-        status = "PAUSED" if paused else "RUNNING"
+        status = debug.location()["status"].upper() if debug else "RUNNING"
         threads = len(debug.threads) if debug is not None else 0
         clones = sum(1 for sprite in runtime.sprites
                      if getattr(sprite, "_is_clone", False))

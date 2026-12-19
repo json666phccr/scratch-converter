@@ -81,14 +81,17 @@ def run_tests(tests):
     print("Scratch 3.0 <-> Python 双向转换器 测试")
     print("=" * 60)
 
-    passed = 0
-    failed = 0
+    from unittest import SkipTest
+    passed = failed = skipped = 0
     for test in tests:
         try:
             if test():
                 passed += 1
             else:
                 failed += 1
+        except SkipTest as error:
+            skipped += 1
+            print(f'  [SKIP] {error}')
         except Exception as error:
             print(f"  [FAIL] 测试失败: {error}")
             traceback.print_exc()
@@ -96,6 +99,6 @@ def run_tests(tests):
 
     print()
     print("=" * 60)
-    print(f"测试结果: {passed} 通过, {failed} 失败, 共 {len(tests)} 个测试")
+    print(f"测试结果: {passed} 通过, {failed} 失败, {skipped} 跳过, 共 {len(tests)} 个测试")
     print("=" * 60)
     return failed == 0

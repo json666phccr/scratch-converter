@@ -9,11 +9,8 @@
       core.cpXXX-xxx.pyd loader：解密 + 许可证绑定 + 探针全在原生代码里
       game.cpXXX-xxx.pyd stage1 + 真实 main（D4；簇副本不参与编译）
 
-字节码级工具（marshal dump / pycdc / exec hook）对原生扩展失效；
-反编译主 init 函数有实际摩擦。但 native 不等于加密：Cython 压缩字符串
-表、片段编码、运行期 import 后的内存状态都是可提取的数据（见
-docs/obfuscator-hardening.md §15）。数据保密需配合 --license-file
-（机器指纹不出分发物）或服务端授权。
+原生编译改变分发格式，不是保密边界。许可证只用于授权，不能保证
+客户端数据保密；服务端凭据和不允许分发的内容不得编入产物。
 
 注意：native 模式下 loader 的调用栈指纹校验被禁用（Cython 代码的
 co_filename 是编译期 .pyx 路径，指纹语义不适用）；loader 整体收进
@@ -211,13 +208,16 @@ def build_native(loader_source_text: str, output_dir: str,
             raise ObfuscationError(
                 f"原生编译失败（检查 C 编译器是否可用）:\n{detail}")
 
-        # 拷贝产物：core/game 扩展 + main.py 壳
-        copied = []
-        for name in os.listdir(workdir):
-            if not name.endswith(('.pyd', '.so')):
-                continue
-            if not any(name.startswith(mod + '.') for mod in modules):
-                continue
+        # 先验证每个模块都恰好有一个当前解释器可加载的产物。
+        from importlib.machinery import EXTENSION_SUFFIXES
+        artifacts = []
+        for mod in modules:
+            matches = [mod + suffix for suffix in EXTENSION_SUFFIXES
+                       if os.path.isfile(os.path.join(workdir, mod + suffix))]
+            if len(matches) != 1 or not os.path.getsize(os.path.join(workdir, matches[0])):
+                raise ObfuscationError(f'缺少有效或唯一的原生扩展: {mod}')
+            artifacts.append(matches[0])
+        for name in artifacts:
             src_file = os.path.join(workdir, name)
             # F2/D2：strip 兜底（-g0 已禁止生成调试段）
             strip = shutil.which('strip')
@@ -227,16 +227,24 @@ def build_native(loader_source_text: str, output_dir: str,
                                    capture_output=True, timeout=60)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-            shutil.copy2(src_file, os.path.join(output_dir, name))
-            copied.append(name)
-        missing = [mod for mod in modules
-                   if not any(name.startswith(mod + '.') for name in copied)]
-        if missing:
-            raise ObfuscationError(
-                f"编译完成但未找到扩展产物: {', '.join(missing)}")
-        main_path = os.path.join(output_dir, 'main.py')
-        with open(main_path, 'w', encoding='utf-8', newline='\n') as handle:
-            handle.write(_MAIN_STUB)
+        created = []
+        try:
+            for name in artifacts:
+                dest = os.path.join(output_dir, name)
+                with open(os.path.join(workdir, name), 'rb') as src, open(dest, 'xb') as dst:
+                    created.append(dest)
+                    shutil.copyfileobj(src, dst)
+            main_path = os.path.join(output_dir, 'main.py')
+            with open(main_path, 'x', encoding='utf-8', newline='\n') as handle:
+                created.append(main_path)
+                handle.write(_MAIN_STUB)
+        except OSError as exc:
+            for path in reversed(created):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            raise ObfuscationError(f'原生产物发布失败: {exc}') from exc
         return output_dir
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

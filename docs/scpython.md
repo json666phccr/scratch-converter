@@ -21,6 +21,21 @@ ScPython（Scratch Python，后缀 `.scpy`）是一门 **Python 风格、Scratch
 
 ## 1. 快速开始
 
+在仓库根目录创建独立运行环境。以下 PowerShell 命令不需要激活虚拟环境，也不需要设置 `PYTHONPATH`：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\scpython.exe doctor
+.\.venv\Scripts\scpython.exe init .\my_game
+.\.venv\Scripts\scpython.exe check .\my_game
+.\.venv\Scripts\scpython.exe lint .\my_game
+.\.venv\Scripts\scpython.exe run .\my_game --frames 60 --stats
+.\.venv\Scripts\scpython.exe export .\my_game -o .\my_game.sb3
+```
+
+安装后还可用 `scratch-vm` 直接调试 `.sb3`。开发转换器时，可改用 `pip install -e '.[dev]'` 安装测试依赖。仅从源码运行时，也可以沿用下方方式：
+
 ```bash
 cd src
 
@@ -769,7 +784,18 @@ python converter.py scpy2scratch <工程目录> out.sb3
 python converter.py sb32scpy <input.sb3> <工程目录>
 ```
 
-`run` 会先在临时目录编译为 sb3，再调用本机 VM 无头执行：
+`run` 会先在临时目录编译为 sb3，再调用本机 VM。默认无头；`--windowed` 显示舞台，`--no-overlay` 可关闭调试面板。普通无头运行在未指定帧数或秒数时默认运行 2 秒；交互调试与窗口模式默认无时限。
+
+```powershell
+scpython run .\my_game --debug --break-source stage.scpy:6
+scpython run .\my_game --windowed --debug --pause-on-start
+```
+
+在调试终端用 `where` 查看当前停点和源码上下文，`step` 步入、`next` 步过、`out` 步出，`continue` 继续执行；用 `break source 文件:行号` 添加断点。路径相对于工程目录，行号从 1 开始，只有生成可执行语句积木的行才能命中。轨迹和运行错误会附带可用的源码位置。源码映射只存在于当前调试会话，不写入导出的 SB3；普通 SB3 仍可按积木 ID、opcode 或条件调试。
+
+可以用 `--extension 文件.py` 显式加载可信的 Python 扩展。它在 VM 进程内运行，不是沙箱；项目不会自行加载这些代码。
+
+其他常用选项：
 
 - `--seconds` / `--frames` 控制运行时长；
 - `--seed` 固定随机数；`--turbo` 立即模式；`--audio` 启用声音；

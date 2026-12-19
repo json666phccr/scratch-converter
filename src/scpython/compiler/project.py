@@ -46,6 +46,7 @@ class ProjectCompiler:
         self.declared_extensions: set = set()
         self.used_extensions: set = set()
         self.last_project: Optional[ProjectIR] = None
+        self.source_texts: Dict[str, str] = {}
 
     # ---------- 扫描 ----------
 
@@ -223,7 +224,7 @@ class ProjectCompiler:
         macros = analyze_macros(macros_path) if macros_path else {}
 
         stage_module = ModuleAnalyzer(
-            stage_path, 'stage.scpy', True).analyze()
+            stage_path, 'stage.scpy', True).analyze(self.source_texts)
         self.merge_macros(stage_module, macros)
         self.declared_extensions.update(stage_module.extensions)
 
@@ -246,7 +247,7 @@ class ProjectCompiler:
         role_specs = self.find_roles(stage_path)
         for index, (path, name) in enumerate(role_specs, 1):
             rel_path = os.path.relpath(path, self.project_root)
-            module = ModuleAnalyzer(path, rel_path, False).analyze()
+            module = ModuleAnalyzer(path, rel_path, False).analyze(self.source_texts)
             # init 中显式写的 name 优先于文件名
             module.name = module.meta.get('name') or name
             self.merge_macros(module, macros)
@@ -262,11 +263,11 @@ class ProjectCompiler:
         self.last_project = project
         return project
 
-    def export(self, output_path: str) -> str:
+    def export(self, output_path: str, *, source_map=None) -> str:
         from scratch_writer import write_scratch_project
 
         project = self.compile()
-        data = write_scratch_project(project)
+        data = write_scratch_project(project, source_map=source_map)
         validate_sb3_json(data, output_path)
         # 舞台背景/角色资源已经由 write_project 写入 costumes/sounds；
         # 这里只负责把资源字节写入 sb3。

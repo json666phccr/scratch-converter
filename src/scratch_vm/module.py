@@ -52,7 +52,7 @@ def _sprite_class_source(sprite: SpriteIR, index: int,
                   f"{sanitize_name(sprite.name, 'sprite')}")
     lines = [
         f"class {class_name}(ScratchSprite):",
-        f'    """角色: {sprite.name}"""',
+        f"    {('角色: ' + sprite.name)!r}",
         "",
     ]
 

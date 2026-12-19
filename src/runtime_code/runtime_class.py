@@ -173,12 +173,21 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             except Exception:
                 pass
         font_path = None
-        for filename in ("msyh.ttc", "simhei.ttf", "arial.ttf"):
-            candidate = os.path.join(
-                os.environ.get("WINDIR", r"C:\Windows"),
-                "Fonts", filename)
-            if os.path.exists(candidate):
-                font_path = candidate
+        font_candidates = ("msyh.ttc", "simhei.ttf", "simsun.ttc", "arial.ttf")
+        font_dirs = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")]
+        if os.name != "nt":
+            font_candidates = ("NotoSansCJK-Regular.ttc", "NotoSansCJK-Regular.otf",
+                               "wqy-zenhei.ttc", "DejaVuSans.ttf")
+            font_dirs.extend(("/usr/share/fonts/opentype/noto",
+                              "/usr/share/fonts/truetype/wqy",
+                              "/usr/share/fonts/truetype/dejavu"))
+        for folder in font_dirs:
+            for filename in font_candidates:
+                candidate = os.path.join(folder, filename)
+                if os.path.exists(candidate):
+                    font_path = candidate
+                    break
+            if font_path:
                 break
         self.font = pygame.font.Font(font_path, 14) if font_path else pygame.font.Font(None, 14)
         self.font_path = font_path
@@ -220,10 +229,8 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                 self.mixer_ready = True
             except Exception:
                 pass
-        self.background = self._load_image(STAGE_COSTUME) if STAGE_COSTUME else None
-        if self.background is not None:
-            self.background = pygame.transform.smoothscale(
-                self.background, self._stage_pixel_size())
+        self.current_backdrop = INITIAL_BACKDROP
+        self._reload_backdrop()
         # 内置扩展按需注册：_BUILTIN_EXTENSIONS 只包含项目实际用到的扩展
         for _ext_name, _ext_handler in _BUILTIN_EXTENSIONS.items():
             self.register_extension(_ext_name, _ext_handler)
@@ -347,9 +354,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             except Exception:
                 self.pen_layer.blit(pygame.transform.smoothscale(
                     old_pen, new_size), (0, 0))
-        if self.background is not None:
-            self.background = pygame.transform.smoothscale(
-                self.background, new_size)
+        self._reload_backdrop()
         # 造型位图按 (名字, 倍率) 保留，窗口来回缩放时无需重新栅格化
         self.costume_cache.clear()
         self.costume_image_scales.clear()
@@ -591,9 +596,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         self.stage_width, self.stage_height = width, height
         self.pen_layer = pygame.Surface(self._stage_pixel_size(), pygame.SRCALPHA)
         self._pen_used = False
-        if self.background is not None:
-            self.background = pygame.transform.smoothscale(
-                self.background, self._stage_pixel_size())
+        self._reload_backdrop()
         self.mask_cache.clear()
         self._clear_sprite_caches()
         self._create_display(maximize=self.maximize)
@@ -1506,7 +1509,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         # 只 blit 背景无法覆盖整个舞台，上一帧的输入框/文字会残留。
         self.stage_surface.fill((255, 255, 255))
         if background is not None:
-            self.stage_surface.blit(background, (0, 0))
+            self.stage_surface.blit(background, self._background_pos)
         if self._pen_used:
             self.stage_surface.blit(self.pen_layer, (0, 0))
         for sprite in list(self.sprites):
@@ -1724,15 +1727,36 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             return self._apply_backdrop(self.current_backdrop + 1)
         return []
 
+    def _reload_backdrop(self):
+        self.background = None
+        self._background_pos = (0, 0)
+        if not BACKDROPS:
+            return
+        _, filename, costume = BACKDROPS[self.current_backdrop % len(BACKDROPS)]
+        image = self._load_image(filename) if filename else None
+        if image is None:
+            return
+        resolution = _sc_num(costume.get('bitmapResolution', 1))
+        scale = self.render_scale / (resolution if resolution > 0 else 1)
+        width, height = image.get_size()
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        if not _image_size_allowed(*size):
+            return
+        center_x = _sc_num(costume.get('rotationCenterX', width / 2))
+        center_y = _sc_num(costume.get('rotationCenterY', height / 2))
+        stage_w, stage_h = self._stage_pixel_size()
+        self._background_pos = (round(stage_w / 2 - center_x * scale),
+                                round(stage_h / 2 - center_y * scale))
+        self.background = (image if size == image.get_size() else
+                           pygame.transform.smoothscale(image, size))
+
     def _apply_backdrop(self, index):
         self.current_backdrop = int(index) % len(BACKDROPS)
-        filename = BACKDROPS[self.current_backdrop][1]
-        image = self._load_image(filename) if filename else None
-        self.background = None
-        if image is not None:
-            self.background = pygame.transform.smoothscale(
-                image, self._stage_pixel_size())
+        self._reload_backdrop()
         name = BACKDROPS[self.current_backdrop][0]
+        if self.stage_sprite is not None:
+            self.stage_sprite.costume_number = self.current_backdrop + 1
+            self.stage_sprite.costume_name = name
         threads = []
         for sprite in list(self.sprites):
             sprite._running = True
@@ -2260,7 +2284,8 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             seen.add(name)
             names.append(name)
 
-        add(STAGE_COSTUME)
+        if BACKDROPS:
+            add(BACKDROPS[self.current_backdrop % len(BACKDROPS)][1])
         for backdrop in BACKDROPS:
             add(backdrop[1])
         for sprite in self.sprites:
@@ -2450,6 +2475,9 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             'stroke': 'none',
             'stroke_width': '1',
             'font_size': '16',
+            'font_family': 'sans-serif',
+            'font_weight': 'normal',
+            'font_style': 'normal',
             'opacity': 1.0,
             'fill_opacity': 1.0,
             'stroke_opacity': 1.0,
@@ -2459,7 +2487,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         style = dict(base)
         for key, name in (('fill', 'fill'), ('stroke', 'stroke'),
                           ('stroke_width', 'stroke-width'),
-                          ('font_size', 'font-size')):
+                          ('font_size', 'font-size'),
+                          ('font_family', 'font-family'),
+                          ('font_weight', 'font-weight'),
+                          ('font_style', 'font-style')):
             value = _svg_get(attrs, name)
             if value is not None:
                 style[key] = value
@@ -2671,19 +2702,22 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         user_space = units == 'userSpaceOnUse'
         unit_scale = self._svg_matrix_scale(matrix)
 
-        def coord_x(value, fallback):
-            text = _sc_str(value if value not in (None, '') else fallback).strip()
-            if text.endswith('%'):
-                return _sc_num(text[:-1]) / 100.0 * width
-            number = _sc_num(text)
-            return number * unit_scale - bbox.x if user_space else number * width
+        def point(x_key, y_key, x_default, y_default):
+            x = _sc_str(_svg_get(attrs, x_key, x_default)).strip()
+            y = _sc_str(_svg_get(attrs, y_key, y_default)).strip()
+            if user_space and not (x.endswith('%') or y.endswith('%')):
+                px, py = _svg_point(matrix, _sc_num(x), _sc_num(y))
+                return px - bbox.x, py - bbox.y
 
-        def coord_y(value, fallback):
-            text = _sc_str(value if value not in (None, '') else fallback).strip()
-            if text.endswith('%'):
-                return _sc_num(text[:-1]) / 100.0 * height
-            number = _sc_num(text)
-            return number * unit_scale - bbox.y if user_space else number * height
+            def coord(text, extent, origin, translation):
+                if text.endswith('%'):
+                    return _sc_num(text[:-1]) / 100.0 * extent
+                number = _sc_num(text)
+                return (number * unit_scale + translation - origin
+                        if user_space else number * extent)
+
+            return (coord(x, width, bbox.x, matrix[4]),
+                    coord(y, height, bbox.y, matrix[5]))
 
         offsets = [stop[0] for stop in stops]
         colors = [stop[1] for stop in stops]
@@ -2706,13 +2740,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             return colors[-1]
 
         if gradient['type'] == 'linear':
-            x1 = coord_x(_svg_get(attrs, 'x1'), '0%')
-            y1 = coord_y(_svg_get(attrs, 'y1'), '0%')
-            x2 = coord_x(_svg_get(attrs, 'x2'), '100%')
-            y2 = coord_y(_svg_get(attrs, 'y2'), '0%')
+            x1, y1 = point('x1', 'y1', '0%', '0%')
+            x2, y2 = point('x2', 'y2', '100%', '0%')
         else:
-            cx = coord_x(_svg_get(attrs, 'cx'), '50%')
-            cy = coord_y(_svg_get(attrs, 'cy'), '50%')
+            cx, cy = point('cx', 'cy', '50%', '50%')
             radius_text = _sc_str(_svg_get(attrs, 'r', '50%')).strip()
             if radius_text.endswith('%'):
                 radius = _sc_num(radius_text[:-1]) / 100.0 * \
@@ -2906,10 +2937,13 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         if not 0 < size * scale <= 512:
             return
         font_size = max(1, int(round(size * scale)))
-        font = self._font(font_size)
+        font = self._font(font_size, style.get('font_family'),
+                          style.get('font_weight'), style.get('font_style'))
         contents = re.findall(r'<tspan[^>]*>(.*?)</tspan>', inner, re.S)
         label = contents[0] if contents else inner
-        label = re.sub(r'<[^>]+>', '', label).strip()
+        label = re.sub(r'<[^>]+>', '', label)
+        import html
+        label = html.unescape(label).strip()
         if not label or len(label) > 4096 or not _image_size_allowed(*font.size(label)):
             return
         rendered = font.render(label, True, fill[:3])
@@ -3062,12 +3096,26 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         except Exception:
             return surface
 
-    def _font(self, size):
+    def _font(self, size, family=None, weight=None, style=None):
         cache = getattr(self, '_font_cache', None)
         if cache is None:
             cache = {}
             self._font_cache = cache
-        if size not in cache:
-            cache[size] = pygame.font.Font(self.font_path, size) if self.font_path else pygame.font.Font(None, size)
-        return cache[size]
+        key = (size, family or '', weight or '', style or '')
+        if key not in cache:
+            path = self.font_path
+            family_text = str(family or '').lower()
+            if family_text and 'sans' not in family_text and 'serif' not in family_text:
+                for filename in ('msyh.ttc', 'simhei.ttf', 'simsun.ttc'):
+                    candidate = os.path.join(os.environ.get('WINDIR', r'C:\Windows'),
+                                             'Fonts', filename)
+                    if os.path.exists(candidate):
+                        path = candidate
+                        break
+            cache[key] = pygame.font.Font(path, size) if path else pygame.font.Font(None, size)
+            if str(weight or '').lower() in ('bold', '700', '800', '900'):
+                cache[key].set_bold(True)
+            if str(style or '').lower() == 'italic':
+                cache[key].set_italic(True)
+        return cache[key]
 '''

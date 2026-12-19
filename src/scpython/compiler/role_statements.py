@@ -146,6 +146,10 @@ class RoleStatementsMixin:
             if not statements:
                 continue
             for stmt in statements:
+                stmt.extra.setdefault('source_path', self.module.rel_path)
+                stmt.extra.setdefault('source_line', node.lineno)
+                stmt.extra.setdefault('source_column', node.col_offset + 1)
+                # 合成的守卫不映射；条件为假时不应命中被它跳过的源码。
                 loop = self.loop_stack[-1] if self.loop_stack else None
                 if loop is not None and loop.guarded:
                     guard = Statement(BlockType.IF)

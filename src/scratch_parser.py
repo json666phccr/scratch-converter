@@ -1554,6 +1554,7 @@ class ScratchParser:
             return Expr(ExprType.EXTENSION_CALL, name=opcode, extra={
                 'namespace': namespace,
                 'opcode': opcode,
+                'block_id': raw.id,
                 'inputs': inputs,
                 'fields': fields,
             })

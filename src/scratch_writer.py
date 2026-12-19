@@ -130,6 +130,7 @@ class ScratchWriter:
     def __init__(self):
         self.all_blocks: Dict[str, Dict] = {}
         self.block_counter = 0
+        self._source_locations: Optional[Dict[str, Tuple[str, int, int]]] = None
 
     def new_block_id(self) -> str:
         """生成唯一的块ID"""
@@ -266,8 +267,22 @@ class ScratchWriter:
 
         return var_names, list_names
 
-    def write_project(self, project: ProjectIR) -> Dict:
-        """将ProjectIR转换为Scratch项目JSON"""
+    def write_project(self, project: ProjectIR, *, source_map: Optional[dict] = None) -> Dict:
+        """转换为 Scratch JSON；可选 source_map 接收本次导出的源码位置。"""
+        self._source_locations = {} if source_map is not None else None
+        try:
+            data = self._write_project(project)
+            if source_map is not None:
+                source_map.clear()
+                for target in data['targets']:
+                    for block_id in target['blocks']:
+                        if block_id in self._source_locations:
+                            source_map[block_id] = self._source_locations[block_id]
+            return data
+        finally:
+            self._source_locations = None
+
+    def _write_project(self, project: ProjectIR) -> Dict:
         self.all_blocks = {}
         self.block_counter = 0
         self.comment_counter = 0
@@ -536,6 +551,12 @@ class ScratchWriter:
             "shadow": False,
             "topLevel": False,
         }
+        if self._source_locations is not None:
+            path = stmt.extra.get('source_path')
+            line = stmt.extra.get('source_line')
+            if isinstance(path, str) and path and type(line) is int and line > 0:
+                self._source_locations[block_id] = (
+                    path, line, stmt.extra.get('source_column', 0))
 
         # 根据块类型设置输入和字段
         if stmt.type == BlockType.WHEN_FLAG_CLICKED:
@@ -1457,14 +1478,14 @@ class ScratchWriter:
         return block_id
 
 
-def write_scratch_project(project: ProjectIR) -> Dict:
+def write_scratch_project(project: ProjectIR, *, source_map: Optional[dict] = None) -> Dict:
     """便捷函数：将ProjectIR转换为Scratch项目JSON"""
     writer = ScratchWriter()
-    return writer.write_project(project)
+    return writer.write_project(project, source_map=source_map)
 
 
-def save_scratch_file(project: ProjectIR, file_path: str):
+def save_scratch_file(project: ProjectIR, file_path: str, *, source_map: Optional[dict] = None):
     """将项目保存为Scratch文件"""
-    data = write_scratch_project(project)
+    data = write_scratch_project(project, source_map=source_map)
     with open(file_path, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)

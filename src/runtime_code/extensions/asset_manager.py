@@ -136,7 +136,7 @@ def _asset_refresh_backdrops(runtime, sprite):
     global BACKDROPS
     BACKDROPS[:] = [
         (costume.get('name', ''),
-         costume.get('md5ext') or costume.get('name', ''))
+         costume.get('md5ext') or costume.get('name', ''), costume)
         for costume in stage.costumes
     ]
 

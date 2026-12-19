@@ -851,14 +851,6 @@ SPRITE_BASE = r'''class ScratchSprite:
         返回 (surface, rect, x, y, scale, direction)；没有造型时 surface 为 None。
         图章（stamp）复用同一份结果，保证图章与画面一致。
         """
-        text_image = self._text_image()
-        if text_image is not None:
-            image, center_x, center_y = text_image
-            image_scale = 1.0
-        else:
-            image = self._costume_surface()
-            center_x = center_y = None
-            image_scale = self._costume_scale()
         runtime = self._runtime
         runtime_scale = runtime.render_scale if runtime is not None else 1.0
         use_interp = runtime is not None and runtime.interpolation and getattr(self, '_render_x', None) is not None
@@ -869,6 +861,14 @@ SPRITE_BASE = r'''class ScratchSprite:
         stage_width = runtime.stage_width if runtime else 480
         stage_height = runtime.stage_height if runtime else 360
         scale = max(1.0, draw_size) / 100.0
+        text_image = self._text_image(scale)
+        if text_image is not None:
+            image, center_x, center_y = text_image
+            image_scale = 1.0
+        else:
+            image = self._costume_surface()
+            center_x = center_y = None
+            image_scale = self._costume_scale()
         x = int((stage_width / 2 + draw_x) * runtime_scale)
         y = int((stage_height / 2 - draw_y) * runtime_scale)
         if image is None:
@@ -961,7 +961,7 @@ SPRITE_BASE = r'''class ScratchSprite:
                     _blend_blit(screen, transformed, rect, mode)
                 else:
                     screen.blit(transformed, rect)
-            else:
+            elif not self.costumes:
                 radius = max(6, int(20 * scale * runtime_scale))
                 pygame.draw.circle(screen, self._placeholder_color(), (x, y), radius)
                 end = (x + int(math.sin(math.radians(direction)) * radius),
@@ -969,6 +969,8 @@ SPRITE_BASE = r'''class ScratchSprite:
                 pygame.draw.line(screen, (40, 40, 40), (x, y), end,
                                  max(1, int(2 * runtime_scale)))
                 rect = pygame.Rect(x - radius, y - radius, radius * 2, radius * 2)
+            else:
+                rect = pygame.Rect(x, y, 0, 0)
         finally:
             if clip_applied:
                 screen.set_clip(previous_clip)
@@ -1148,8 +1150,13 @@ SPRITE_BASE = r'''class ScratchSprite:
         text = state.get('text', '')
         if not with_wrap:
             return len(text.split('\n')) if text else 0
-        font = self._text_font(state.get('font'), 24)
-        return len(self._text_wrap_lines(font, text, _sc_num(state.get('width', 480))))
+        font = self._text_font(state.get('font'), 24, text)
+        scale = max(1.0, _sc_num(self.size)) / 100.0
+        return len(self._text_wrap_lines(font, text, self._text_layout_width(state, scale)))
+
+    def _text_layout_width(self, state, scale):
+        # 字形随角色缩放，换行宽度和对齐基准使用舞台单位。
+        return max(1.0, _sc_num(state.get('width', 480))) / scale
 
     def _text_attribute(self, attribute):
         state = self._text_ensure()
@@ -1168,7 +1175,7 @@ SPRITE_BASE = r'''class ScratchSprite:
             return state.get('align', 'center')
         return ''
 
-    def _text_font(self, family, size):
+    def _text_font(self, family, size, text=''):
         names = {
             'sans serif': 'Arial,DejaVu Sans',
             'serif': 'Times New Roman,DejaVu Serif',
@@ -1184,13 +1191,24 @@ SPRITE_BASE = r'''class ScratchSprite:
             cache = self._runtime._text_font_cache
         key = (names, size)
         if cache is not None and key in cache:
-            return cache[key]
-        try:
-            font = pygame.font.SysFont(names, size)
-        except Exception:
-            font = pygame.font.Font(None, size)
-        if cache is not None:
-            cache[key] = font
+            font, path = cache[key]
+        else:
+            try:
+                path = pygame.font.match_font(names)
+                font = pygame.font.Font(path, size)
+            except (OSError, TypeError, pygame.error):
+                path = None
+                font = pygame.font.Font(None, size)
+            if cache is not None:
+                cache[key] = (font, path)
+        if self._runtime is not None and not text.isascii():
+            # SDL_ttf 的 metrics 可能返回方框本身的度量，不能据此判断缺字。
+            import pygame.freetype as freetype
+            if not freetype.get_init():
+                freetype.init()
+            chars = ''.join(dict.fromkeys(c for c in text if not c.isascii() and c.isprintable()))
+            if chars and any(glyph is None for glyph in freetype.Font(path, size).get_metrics(chars)):
+                return self._runtime._font(size)
         return font
 
     @staticmethod
@@ -1232,19 +1250,22 @@ SPRITE_BASE = r'''class ScratchSprite:
             lines.append(current.rstrip())
         return lines
 
-    def _text_image(self):
+    def _text_image(self, scale=None):
         """把当前艺术字渲染成 Surface，返回 (surface, 旋转中心x, 旋转中心y)"""
         view = self._text_view()
         if view is None or not view['displayed']:
             return None
         state = view['state']
         animation = view['animation']
+        if scale is None:
+            scale = max(1.0, _sc_num(self.size)) / 100.0
+        width = self._text_layout_width(state, scale)
         cache_key = None
         text_cache = None
         if animation not in ('rainbow', 'shake', 'zoom'):
             # 静态/打字动画的同一段文字只渲染一次
             cache_key = (view['displayed'], state.get('font'),
-                         state.get('width'), state.get('outline_width'),
+                         width, state.get('outline_width'),
                          state.get('color'), state.get('outline_color'),
                          state.get('align'))
             text_cache = getattr(self, '_text_cache', None)
@@ -1256,8 +1277,7 @@ SPRITE_BASE = r'''class ScratchSprite:
         font_size = 24.0
         if animation == 'zoom':
             font_size = max(1.0, 24.0 * max(0.02, view['progress']))
-        font = self._text_font(state.get('font'), font_size)
-        width = max(1.0, _sc_num(state.get('width', 480)))
+        font = self._text_font(state.get('font'), font_size, state.get('text', ''))
         outline = max(0.0, _sc_num(state.get('outline_width', 0)))
         line_height = font_size * 8.0 / 7.0
         padding = font_size / 7.0

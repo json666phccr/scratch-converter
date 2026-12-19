@@ -17,11 +17,12 @@ from __future__ import annotations
 from typing import Optional
 
 from .debugger import DebugController
+from .extensions import ExtensionLoadError
 from .interpreter import VMInterpreter
 from .loader import LoadedProject, LoadError, load_project
 from .module import RuntimeModule, build_module
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 __all__ = [
     "run_project",
@@ -31,6 +32,7 @@ __all__ = [
     "DebugController",
     "LoadedProject",
     "LoadError",
+    "ExtensionLoadError",
     "RuntimeModule",
     "__version__",
 ]
@@ -44,6 +46,8 @@ def run_project(path: str,
                 overlay: bool = False,
                 trace: Optional[int] = None,
                 watch: Optional[list] = None,
+                *, extensions=None, source_map=None, source_texts=None, breakpoints=(),
+                trace_size=2000, trace_print=False, pause_on_start=False, error_output=None,
                 **options) -> dict:
     """加载并运行项目，返回运行快照。
 
@@ -62,28 +66,39 @@ def run_project(path: str,
         ``{"frames", "elapsed", "stats", "variables", "errors"}``
         （指定 ``trace`` / ``watch`` 时额外包含 ``"trace"`` / ``"watches"``）
     """
-    with load_project(path) as loaded:
+    with load_project(path, source_map=source_map, source_texts=source_texts) as loaded:
         module = build_module(loaded.project, loaded.assets_dir)
         runtime = module.create_runtime(
             headless=headless, assets_dir=loaded.assets_dir, **options)
-        interpreter = VMInterpreter(
-            loaded.project, module, runtime, debug=None)
-        controller = DebugController(
-            interpreter, runtime, loaded.project, trace_size=2000)
-        controller.interactive = bool(debug)
-        interpreter.debug = controller
-        for expression in (watch or []):
-            controller.add_watch(expression)
-
-        if overlay and not headless:
-            from .overlay import DebugOverlay
-            DebugOverlay(runtime, controller, enabled=True)
-
-        module.create_sprites(runtime)
+        controller = None
         try:
+            interpreter = VMInterpreter(loaded.project, module, runtime,
+                                        extensions=extensions)
+            controller = DebugController(interpreter, runtime, loaded.project,
+                                         trace_size=trace_size, trace_print=trace_print,
+                                         source_map=loaded.source_map,
+                                         source_texts=loaded.source_texts, error_output=error_output)
+            controller.interactive = bool(debug)
+            interpreter.debug = controller
+            for kind, value in breakpoints:
+                controller.add_breakpoint(kind, value)
+            for expression in (watch or []):
+                controller.add_watch(expression)
+
+            panel = None
+            if overlay and not headless:
+                from .overlay import DebugOverlay
+                panel = DebugOverlay(runtime, controller, enabled=True)
+            module.create_sprites(runtime)
+            if pause_on_start:
+                controller.pause()
+            if debug:
+                from .cli import CommandShell
+                CommandShell(controller, runtime, panel).start()
             runtime.start(max_frames=max_frames, max_seconds=max_seconds)
         finally:
-            controller.shutdown()
+            if controller is not None:
+                controller.shutdown()
             runtime.shutdown()
         result = {
             "frames": runtime.frame,

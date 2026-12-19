@@ -26,13 +26,15 @@ class ModuleAnalyzer:
         self.rel_path = rel_path
         self.is_stage = is_stage
 
-    def analyze(self) -> ModuleInfo:
+    def analyze(self, source_texts=None) -> ModuleInfo:
         try:
             with open(self.path, 'r', encoding='utf-8') as handle:
                 source = handle.read()
         except OSError as error:
             raise ScPythonError(f"无法读取文件: {error}", path=self.path)
 
+        if source_texts is not None:
+            source_texts[self.rel_path] = source
         try:
             transformed = preprocess(source)
         except ScPythonSyntaxError as error:

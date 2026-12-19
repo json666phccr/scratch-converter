@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scratch-converter"
+version = "0.16.0"
+description = "ScPython compiler and Scratch debugging VM"
+requires-python = ">=3.9"
+dependencies = ["pygame>=2.6.1,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+scpython = "scpython.cli:main"
+scratch-vm = "scratch_vm.cli:main"
+
+[tool.setuptools]
+py-modules = ["convert_log", "converter", "converter_cli", "ir", "python_generator", "python_parser", "scratch_parser", "scratch_writer"]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"runtime_code.extensions" = ["config.json"]

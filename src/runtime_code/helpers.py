@@ -3,7 +3,7 @@
 
 HELPERS = r'''
 _SCRATCH_LIST_LIMIT = 200000
-_RUNTIME_VERSION = '0.15.0'
+_RUNTIME_VERSION = '0.16.0'
 _ASSET_INPUT_LIMIT = 16 * 1024 * 1024
 
 
@@ -236,7 +236,9 @@ def _wav_audio_size(data):
     if not (1 <= channels <= 2 and 1 <= rate <= 192000 and align):
         return None
     if codec in (1, 3):  # PCM or IEEE float
-        if bits not in ((8, 16, 24, 32) if codec == 1 else (32,)):
+        if codec == 1 and bits not in (8, 16, 24, 32):
+            return None
+        if codec == 3 and bits != 32:
             return None
         if align != channels * (bits // 8) or payload_size % align:
             return None

@@ -19,10 +19,19 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from os import PathLike
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
-from ir import BlockType, Expr, ExprType, ProjectIR, Statement, sanitize_name
+from ir import (BlockType, Expr, ExprType, ProjectIR, Statement,
+                extension_reporter_source, sanitize_name)
 from python_generator import PythonGenerator
+
+from .extensions import ExtensionRegistry
+
+
+class _ExtensionExecutionError(RuntimeError):
+    """区分扩展异常与 Scratch 控制流和普通表达式回退。"""
 
 
 class _VMReturn(Exception):
@@ -114,12 +123,19 @@ _EXT_SPECIAL_OPS = {"foreachitemvalue", "foreachitemnum"}
 class VMInterpreter:
     """Scratch IR 解释器"""
 
-    def __init__(self, project: ProjectIR, module, runtime, debug=None):
+    def __init__(self, project: ProjectIR, module, runtime, debug=None,
+                 extensions=None):
+        """``extensions`` 是显式信任的本地 .py 路径或路径迭代对象。"""
         self.project = project
         self.module = module
         self.runtime = runtime
         self.debug = debug
         self.namespace = module.namespace
+        self._extensions = ExtensionRegistry()
+        if isinstance(extensions, (str, PathLike)):
+            extensions = (extensions,)
+        for path in extensions if extensions is not None else ():
+            self.load_extension(path)
 
         self.gen = PythonGenerator()
         self.gen._prepare_globals(project)
@@ -144,6 +160,22 @@ class VMInterpreter:
             "_sc_list_values", lambda value: list(value or ()))
 
         self._build_indexes()
+
+    def register_extension(self, opcode, callback) -> None:
+        """在启动脚本前注册 ``callback(inputs, fields)``。"""
+        self._extensions.register(opcode, callback)
+
+    def load_extension(self, path) -> None:
+        """在启动脚本前加载可信本地文件并调用 ``register(registry)``。"""
+        self._extensions.load(path)
+
+    @staticmethod
+    def _extension_reporter_source(expr: Expr, inputs: str) -> str:
+        extra = expr.extra
+        return (f"type(self).VM._eval_extension_reporter(self, "
+                f"{extra.get('namespace', '')!r}, {extra.get('opcode', '')!r}, "
+                f"{{{inputs}}}, {extra.get('fields', {})!r}, "
+                f"{extra.get('block_id')!r})")
 
     # ===================== 索引构建 =====================
 
@@ -173,9 +205,13 @@ class VMInterpreter:
                  if stmt.type in _HAT_TYPES])
             self._install_class_methods(sprite_cls)
 
-            for stmt in self._iter_statements(sprite.statements):
-                self._compile_statement_exprs(stmt)
-                self._compile_leaf(stmt)
+            token = extension_reporter_source.set(self._extension_reporter_source)
+            try:
+                for stmt in self._iter_statements(sprite.statements):
+                    self._compile_statement_exprs(stmt)
+                    self._compile_leaf(stmt)
+            finally:
+                extension_reporter_source.reset(token)
 
     def _install_class_methods(self, cls) -> None:
         interpreter = self
@@ -586,12 +622,50 @@ class VMInterpreter:
 
     # ===================== 扩展语句 =====================
 
+    @staticmethod
+    def _call_extension(callback, opcode, inputs, fields, block_id):
+        try:
+            return callback(inputs, fields)
+        except (Exception, SystemExit) as error:
+            raise _ExtensionExecutionError(
+                f"扩展 {opcode} (block={block_id or '-'}): "
+                f"{type(error).__name__}: {error}") from error
+
+    def _eval_extension_reporter(self, sprite, namespace, opcode, inputs,
+                                 fields, block_id):
+        callback = self._extensions.get(opcode)
+        if callback is None:
+            return sprite.extension(namespace, opcode, inputs, fields)
+        try:
+            return self._call_extension(callback, opcode, inputs, fields, block_id)
+        except _ExtensionExecutionError as error:
+            if self.state() is not None:
+                raise
+            # 帽子的条件等表达式可能在脚本线程之外求值。
+            if self.debug is not None:
+                source = Statement(type=BlockType.EXTENSION, extra={
+                    "opcode": opcode, "block_id": block_id,
+                })
+                self.debug.record_error(SimpleNamespace(sprite=sprite), source, error)
+            else:
+                self._warn(str(error))
+            return 0
+
     def _exec_extension(self, stmt: Statement, state: VMThreadState) -> None:
+        opcode = str(stmt.extra.get("opcode") or "")
+        callback = self._extensions.get(opcode)
+        if callback is not None:
+            frame = self._current_frame()
+            inputs = {name: self.eval_expr(expr, state.sprite, frame)
+                      for name, expr in (stmt.extra.get("inputs") or ())}
+            fields = copy.deepcopy(stmt.extra.get("fields") or {})
+            self._call_extension(callback, opcode, inputs, fields,
+                                 stmt.extra.get("block_id"))
+            return
+
         if not stmt.body:
             self._exec_leaf(stmt, state)
             return
-
-        opcode = str(stmt.extra.get("opcode") or "")
         short = opcode.lower().split("_", 1)[-1]
         namespace = str(stmt.extra.get("namespace") or "").lower()
 
@@ -667,7 +741,8 @@ class VMInterpreter:
             env.update(frame.locals)
         try:
             exec(code, self.namespace, env)
-        except (StopIteration, self._ProcedureReturn, _VMReturn):
+        except (StopIteration, self._ProcedureReturn, _VMReturn,
+                _ExtensionExecutionError):
             raise
         except Exception as error:
             if self.debug is not None:
@@ -688,6 +763,8 @@ class VMInterpreter:
             env.update(frame.locals)
         try:
             return eval(code, self.namespace, env)
+        except _ExtensionExecutionError:
+            raise
         except Exception as error:
             self._warn(f"表达式求值失败 {expr.type.name}: {error}")
             return self._expr_fallback(expr)

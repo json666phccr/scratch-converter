@@ -337,7 +337,7 @@ class PythonGenerator:
         """生成模块化多文件输出
 
         返回 (入口代码, {附加文件名: 代码})：
-        - <prefix>_runtime.py   运行时与辅助函数（所有角色共享）
+        - <prefix>_runtime*.py   运行时入口、共享状态及职责模块
         - <prefix>_sprite_NN_*.py  每个角色一个模块
         """
         self._prepare_globals(project)
@@ -349,15 +349,26 @@ class PythonGenerator:
             "",
         ]
         runtime_module = f"{prefix}_runtime"
-        runtime_lines = list(header)
-        runtime_lines.extend(self._module_imports())
-        runtime_lines.extend(self._generate_runtime_helpers())
-        runtime_lines.append("")
-        runtime_lines.extend(self._generate_runtime_constants(project))
-        runtime_lines.extend(self._generate_runtime_class())
-        runtime_lines.append("")
-        runtime_lines.extend(self._generate_base_class())
-        files = {runtime_module + ".py": "\n".join(runtime_lines)}
+        shared_module = f"{runtime_module}_shared"
+        assets_module = f"{runtime_module}_assets"
+        base_module = f"{runtime_module}_base"
+        shared = (header + self._module_imports() + self._generate_runtime_helpers()
+                  + self._generate_runtime_constants(project))
+        shared.append("__all__ = [name for name in globals() if not name.startswith('__')]")
+        shared_import = f"from {shared_module} import *"
+        runtime_lines = self._generate_runtime_class()
+        asset_start = runtime_lines.index("    def _project_asset_path(self, filename):")
+        runtime_lines[0] = "class ScratchRuntime(_RuntimeAssets):"
+        files = {
+            shared_module + ".py": "\n".join(shared),
+            assets_module + ".py": "\n".join(
+                header + [shared_import, "", "class _RuntimeAssets:"] + runtime_lines[asset_start:]),
+            base_module + ".py": "\n".join(
+                header + [shared_import, ""] + self._generate_base_class()),
+            runtime_module + ".py": "\n".join(
+                header + [shared_import, f"from {assets_module} import _RuntimeAssets",
+                          f"from {base_module} import ScratchSprite", ""] + runtime_lines[:asset_start]),
+        }
 
         sprite_modules = []
         for index, sprite in enumerate(project.sprites, 1):
@@ -460,17 +471,16 @@ class PythonGenerator:
                     asset_names.add(name)
         lines.append(f"PROJECT_ASSET_NAMES = {tuple(sorted(asset_names))!r}")
 
-        stage_costume = ''
+        initial_backdrop = 0
         backdrops = []
         if project.stage is not None and project.stage.costumes:
-            stage_costume = (project.stage.costumes[0].get('md5ext') or
-                             project.stage.costumes[0].get('name') or '')
+            initial_backdrop = project.stage.current_costume % len(project.stage.costumes)
             backdrops = [
                 (costume.get('name', ''),
-                 costume.get('md5ext') or costume.get('name', ''))
+                 costume.get('md5ext') or costume.get('name', ''), costume)
                 for costume in project.stage.costumes
             ]
-        lines.append(f"STAGE_COSTUME = {stage_costume!r}")
+        lines.append(f"INITIAL_BACKDROP = {initial_backdrop!r}")
         lines.append(f"BACKDROPS = {backdrops!r}")
         lines.append(f"GLOBALS = {_dict_literal(self.stage_globals)}")
         lines.append(extension_registrations_source(self.ext_registrations))

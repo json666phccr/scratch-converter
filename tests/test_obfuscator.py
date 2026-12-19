@@ -487,7 +487,8 @@ def test_obfuscator_resists_exec_hook():
                 "orig = builtins.exec\n"
                 "def hook(obj, gl=None, loc=None):\n"
                 "    if (isinstance(obj, types.CodeType)\n"
-                "            and obj.co_filename.startswith('<')):\n"
+                "            and obj.co_filename.startswith('<')\n"
+                "            and not obj.co_filename.startswith('<frozen ')):\n"
                 "        captured.append(1)\n"
                 "        raise SystemExit(0x51B3)\n"
                 "    return orig(obj, gl, loc)\n"
@@ -638,20 +639,56 @@ def _has_native_compiler() -> bool:
     return shutil.which('gcc') is not None or shutil.which('cl') is not None
 
 
+def test_native_publication(tmp_path, monkeypatch):
+    import pytest
+    from importlib.machinery import EXTENSION_SUFFIXES
+    from pathlib import Path
+    from obfuscator import native
+
+    monkeypatch.setitem(sys.modules, 'Cython', object())
+    monkeypatch.setattr(native, '_pick_compiler', lambda: [])
+    monkeypatch.setattr(native.shutil, 'which', lambda _: None)
+    for scenario in ('missing', 'conflict', 'success'):
+        def build(cmd, cwd, **kwargs):
+            for module in ('core', 'game'):
+                if scenario == 'missing' and module == 'game':
+                    continue
+                (Path(cwd) / (module + EXTENSION_SUFFIXES[0])).write_bytes(b'module')
+            if scenario == 'conflict':
+                (output / 'main.py').write_bytes(b'existing')
+            return subprocess.CompletedProcess(cmd, 0)
+
+        output = tmp_path / scenario
+        monkeypatch.setattr(native.subprocess, 'run', build)
+        if scenario == 'success':
+            native.build_native('', str(output), game_source='')
+            assert len(list(output.iterdir())) == 3
+        else:
+            with pytest.raises(native.ObfuscationError):
+                native.build_native('', str(output), game_source='')
+            if scenario == 'missing':
+                assert not list(output.iterdir())
+            else:
+                assert list(output.iterdir()) == [output / 'main.py']
+                assert (output / 'main.py').read_bytes() == b'existing'
+
+
 def test_native_build():
     """OBF-T2b Tier 2 原生编译：loader 编译为 .pyd，产物可运行且
     目录中不含解密器 Python 源码（无编译器时跳过）"""
     print("[测试T2b] native 原生编译")
 
+    import unittest
     if not _has_native_compiler():
-        print("  [SKIP] 未找到 C 编译器（gcc/cl），跳过 native 测试")
-        return True
-
+        if os.environ.get('REQUIRE_NATIVE') == '1':
+            raise AssertionError('原生构建必须提供 gcc 或 cl')
+        raise unittest.SkipTest('未找到 gcc 或 cl')
     try:
         import Cython  # noqa: F401
     except ImportError:
-        print("  [SKIP] 未安装 Cython，跳过 native 测试")
-        return True
+        if os.environ.get('REQUIRE_NATIVE') == '1':
+            raise
+        raise unittest.SkipTest('未安装 Cython')
 
     with tempfile.TemporaryDirectory() as folder:
         project_json = make_project({

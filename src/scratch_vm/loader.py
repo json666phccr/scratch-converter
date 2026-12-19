@@ -20,7 +20,7 @@ import os
 import shutil
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from ir import ProjectIR
@@ -45,6 +45,8 @@ class LoadedProject:
     project: ProjectIR
     assets_dir: str
     temp_dir: Optional[str] = None
+    source_map: dict = field(default_factory=dict)
+    source_texts: dict = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -130,12 +132,16 @@ def _extract_assets(archive: zipfile.ZipFile, target_dir: str) -> None:
                 info.filename, f"解压资源失败: {error}") from error
 
 
-def load_project(path: str, extract_assets: bool = True) -> LoadedProject:
+def load_project(path: str, extract_assets: bool = True, *,
+                 source_map: Optional[dict] = None,
+                 source_texts: Optional[dict] = None) -> LoadedProject:
     """读取 .sb3/.zip/.json 项目。
 
     Args:
         path: 项目文件路径
         extract_assets: 是否解压 .sb3 内的资源（测试可关闭以加速）
+        source_map: 可信调用者传入的 {block_id: (路径, 行号, 列号)}
+        source_texts: 可信调用者传入的 {路径: 源码文本}，不从项目读取
 
     Raises:
         LoadError: 文件不存在、格式错误、缺少 project.json 等
@@ -177,4 +183,6 @@ def load_project(path: str, extract_assets: bool = True) -> LoadedProject:
         project=project,
         assets_dir=assets_dir,
         temp_dir=temp_dir,
+        source_map=dict(source_map or {}),
+        source_texts=dict(source_texts or {}),
     )

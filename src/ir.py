@@ -13,6 +13,7 @@ import re
 import hashlib
 from typing import Any, Dict, List, Optional, Set, Union
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 from enum import Enum, auto
 import uuid
 
@@ -57,6 +58,8 @@ def sanitize_name(name: str, prefix: str = "") -> str:
 
 
 _PROCEDURE_NAME_RESOLVER = None
+# VM 编译时局部注入报告器分派；普通转换仍生成 self.extension 调用。
+extension_reporter_source = ContextVar('extension_reporter_source', default=None)
 
 
 def set_procedure_name_resolver(resolver):
@@ -418,6 +421,9 @@ class Expr:
             inputs = ', '.join(
                 f"{key!r}: {value.to_python_source()}"
                 for key, value in self.extra.get('inputs', []))
+            render = extension_reporter_source.get()
+            if render is not None:
+                return render(self, inputs)
             return (f"self.extension({self.extra.get('namespace', '')!r}, "
                     f"{self.extra.get('opcode', '')!r}, {{{inputs}}}, "
                     f"{self.extra.get('fields', {})!r})")

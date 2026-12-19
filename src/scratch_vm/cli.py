@@ -10,6 +10,7 @@ import threading
 from typing import List, Optional
 
 from .debugger import DebugController
+from .extensions import ExtensionLoadError
 from .interpreter import VMInterpreter
 from .loader import LoadError, load_project
 from .module import build_module
@@ -24,15 +25,23 @@ COMMAND_HELP = """可用命令:
   help | h                 显示本帮助
   continue | c             继续运行
   pause | p                暂停
-  step | s                 单步一个积木
-  frame | sf               单步一帧
+  step | s                 执行当前积木并进入自制积木
+  next | n                 步过自制积木调用
+  out                      执行到当前自制积木返回
+  where                    显示暂停状态与当前位置
+  frame | sf               在目标帧的首个可用积木边界停下
   trace | t [n]            最近 n 条执行记录（默认 20）
   stack | bt               所有线程的调用栈
   threads | th             活动线程列表
   vars | v [角色]          查看变量/列表
   watch | w [表达式]       查看或添加 watch 表达式
-  break | b <类型> <值>    断点: opcode / sprite / block / if
+  break | b <类型> <值>    断点: opcode / sprite / block / source / if
+                            source 使用项目相对路径 FILE:LINE
+                            可选: --once 或 --ignore N
+  run-to <block-id>        运行到指定积木（设置临时断点）
   breaks | bl              断点列表
+  enable | be <N>          启用断点
+  disable | bdisable <N>   禁用断点
   delete | bd <N|all>      删除断点
   stats | st               执行统计
   overlay | o              切换可视化调试面板
@@ -73,13 +82,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     runtime_group.add_argument("--windowed", action="store_true",
                                help="以普通窗口启动（默认最大化）")
 
+    runtime_group.add_argument("--extension", action="append", default=[],
+                               metavar="FILE", help="显式加载可信本地 Python 扩展（可重复）")
+
     debug_group = parser.add_argument_group("调试")
     debug_group.add_argument("--debug", action="store_true",
                              help="启用交互调试（从 stdin 读取命令）")
     debug_group.add_argument("--pause-on-start", action="store_true",
                              help="启动后立即暂停")
     debug_group.add_argument("--trace", action="store_true",
-                             help="打印每条执行的积木")
+                             help="打印到达的每个积木边界")
     debug_group.add_argument("--trace-size", type=int, default=2000,
                              help="trace 环形缓冲大小（默认 2000）")
     debug_group.add_argument("--break-opcode", action="append", default=[],
@@ -88,8 +100,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              metavar="NAME", help="按角色名设断点")
     debug_group.add_argument("--break-block", action="append", default=[],
                              metavar="ID", help="按 block id 设断点")
+    debug_group.add_argument("--break-source", action="append", default=[],
+                             metavar="FILE:LINE", help="按 ScPython 源码行设断点（需要会话映射）")
     debug_group.add_argument("--break-if", action="append", default=[],
-                             metavar="EXPR", help="条件断点（Python 表达式）")
+                             metavar="EXPR", help="条件断点（受限只读表达式）")
     debug_group.add_argument("--watch", action="append", default=[],
                              metavar="EXPR", help="watch 表达式")
     debug_group.add_argument("--no-overlay", action="store_true",
@@ -129,6 +143,9 @@ class CommandShell:
                 line = input(self._prompt())
             except (EOFError, KeyboardInterrupt):
                 print("[debug] stdin 已关闭，继续运行。", flush=True)
+                with self.debug.cond:
+                    self.debug.interactive = False
+                    self.debug.resume()
                 return
             if not line.strip():
                 continue
@@ -152,6 +169,16 @@ class CommandShell:
             self.debug.pause()
         elif command in ("step", "s"):
             self.debug.step_block()
+        elif command in ("next", "n"):
+            self.debug.step_block("next")
+        elif command == "out":
+            self.debug.step_block("out")
+        elif command == "where":
+            location = self.debug.location()
+            context = location.pop("source_context", [])
+            print(location, flush=True)
+            for source_line in context:
+                print(f"  {source_line}", flush=True)
         elif command in ("frame", "sf"):
             self.debug.step_frame()
         elif command in ("trace", "t"):
@@ -168,6 +195,19 @@ class CommandShell:
             self._break(argument)
         elif command in ("breaks", "bl"):
             self._print_breaks()
+        elif command in ("run-to", "until"):
+            if not argument:
+                print("[debug] 用法: run-to <block-id>", flush=True)
+            else:
+                self.debug.add_breakpoint("block", argument, once=True)
+                self.debug.resume()
+                self._print_breaks()
+        elif command in ("enable", "be"):
+            print("[debug] 已启用" if self.debug.set_breakpoint_enabled(argument, True)
+                  else "[debug] 断点编号无效", flush=True)
+        elif command in ("disable", "bdisable"):
+            print("[debug] 已禁用" if self.debug.set_breakpoint_enabled(argument, False)
+                  else "[debug] 断点编号无效", flush=True)
         elif command in ("delete", "bd"):
             ok = self.debug.delete_breakpoint(argument or "all")
             print("[debug] 已删除" if ok else "[debug] 删除失败", flush=True)
@@ -201,10 +241,11 @@ class CommandShell:
             print("[trace] 暂无记录", flush=True)
             return
         for item in records:
+            source = f" source={item['source']}" if item['source'] else ""
             print(
                 f"#{item['seq']} f{item['frame']} t{item['tid']} "
                 f"{item['sprite']} {item['opcode']} "
-                f"block={item['block_id'] or '-'} [{item['script']}]",
+                f"block={item['block_id'] or '-'} [{item['script']}]{source}",
                 flush=True)
 
     def _print_stacks(self) -> None:
@@ -255,20 +296,50 @@ class CommandShell:
     def _break(self, argument: str) -> None:
         parts = argument.split(maxsplit=1)
         if len(parts) < 2:
-            print("[debug] 用法: break opcode|sprite|block|if <值>", flush=True)
+            print("[debug] 用法: break opcode|sprite|block|source|if <值> [--once] [--ignore N]", flush=True)
             return
         kind, value = parts[0].lower(), parts[1].strip()
+        options = value.split()
+        once = "--once" in options
+        ignore = 0
+        clean_options = []
+        skip = False
+        for item in options:
+            if skip:
+                skip = False
+                continue
+            if item == "--once":
+                continue
+            if item == "--ignore":
+                if len(clean_options) + 1 >= len(options):
+                    print("[debug] --ignore 后需要次数", flush=True)
+                    return
+                try:
+                    ignore = int(options[options.index(item) + 1])
+                except ValueError:
+                    print("[debug] --ignore 次数必须是整数", flush=True)
+                    return
+                skip = True
+                continue
+            clean_options.append(item)
+        value = " ".join(clean_options)
         if kind in ("if", "cond", "condition"):
             kind = "cond"
-        if kind not in ("opcode", "sprite", "block", "cond"):
-            print("[debug] 断点类型应为 opcode/sprite/block/if", flush=True)
+        if kind not in ("opcode", "sprite", "block", "source", "cond"):
+            print("[debug] 断点类型应为 opcode/sprite/block/source/if", flush=True)
             return
         if kind == "opcode":
             for item in value.split(","):
                 if item.strip():
-                    self.debug.add_breakpoint("opcode", item.strip())
+                    self.debug.add_breakpoint("opcode", item.strip(),
+                                               once=once, ignore=ignore)
         else:
-            self.debug.add_breakpoint(kind, value)
+            try:
+                self.debug.add_breakpoint(kind, value, once=once,
+                                          ignore=ignore)
+            except (SyntaxError, ValueError) as error:
+                print(f"[debug] 无效断点: {error}", flush=True)
+                return
         self._print_breaks()
 
     def _print_breaks(self) -> None:
@@ -303,6 +374,8 @@ def _configure_debug(debug: DebugController, args) -> None:
         debug.add_breakpoint("sprite", value)
     for value in args.break_block:
         debug.add_breakpoint("block", value)
+    for value in args.break_source:
+        debug.add_breakpoint("source", value)
     for value in args.break_if:
         debug.add_breakpoint("cond", value)
     for value in args.watch:
@@ -325,7 +398,8 @@ def _print_final(debug: DebugController, args) -> None:
                 print(f"  列表 {name} = {value!r}", flush=True)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, source_map: Optional[dict] = None,
+         source_texts: Optional[dict] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -343,7 +417,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         random.seed(args.seed)
 
     try:
-        loaded = load_project(args.project)
+        loaded = load_project(args.project, source_map=source_map,
+                              source_texts=source_texts)
     except LoadError as error:
         print(f"加载失败: {error}", file=sys.stderr)
         return 2
@@ -368,15 +443,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         need_debug = bool(
             args.debug or args.trace or args.pause_on_start
             or args.break_opcode or args.break_sprite or args.break_block
-            or args.break_if or args.watch or args.stats or args.dump_vars
+            or args.break_source or args.break_if or args.watch or args.stats or args.dump_vars
             or (not args.no_overlay and not args.headless))
-        interpreter = VMInterpreter(loaded.project, module, runtime, debug=None)
+        try:
+            interpreter = VMInterpreter(loaded.project, module, runtime,
+                                        extensions=args.extension)
+        except ExtensionLoadError as error:
+            runtime.shutdown()
+            print(f"扩展加载失败: {error}", file=sys.stderr)
+            return 2
         if need_debug:
             debug = DebugController(
                 interpreter, runtime, loaded.project,
-                trace_size=args.trace_size)
+                trace_size=args.trace_size, source_map=loaded.source_map,
+                source_texts=loaded.source_texts)
             interpreter.debug = debug
-            _configure_debug(debug, args)
+            try:
+                _configure_debug(debug, args)
+            except (SyntaxError, ValueError) as error:
+                runtime.shutdown()
+                print(f"无效调试参数: {error}", file=sys.stderr)
+                return 2
 
         from .overlay import DebugOverlay
         if debug is not None and not args.no_overlay:
@@ -384,13 +471,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         module.create_sprites(runtime)
 
-        shell = None
-        if args.debug:
-            shell = CommandShell(debug, runtime, overlay)
-            shell.start()
-
         if debug is not None and args.pause_on_start:
             debug.pause()
+
+        if args.debug:
+            CommandShell(debug, runtime, overlay).start()
 
         try:
             runtime.start(max_frames=args.frames, max_seconds=args.seconds)

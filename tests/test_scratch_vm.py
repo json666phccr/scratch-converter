@@ -351,6 +351,189 @@ def test_vm_debugger_breakpoint_step_trace():
     return True
 
 
+def test_vm_debugger_procedure_depth_and_watch():
+    from types import SimpleNamespace
+
+    from ir import BlockType, Statement
+    from scratch_vm.interpreter import VMThreadState, VMFrame
+
+    runtime = SimpleNamespace(frame=0, sprites=[])
+    controller = DebugController(None, runtime, None)
+    state = VMThreadState(1, SimpleNamespace(name="角色"), "测试脚本")
+    controller.thread_started(state)
+    controller.pause()
+    assert controller.location()["status"] == "pause_requested"
+    assert not controller.step_block()
+
+    def boundary(block_id):
+        stmt = Statement(BlockType.UNKNOWN, extra={"block_id": block_id})
+        controller.before_statement(state, stmt)
+
+    def worker():
+        boundary("call")
+        state.frames.append(VMFrame("procedure", "自制积木"))
+        boundary("inside")
+        state.frames.pop()
+        boundary("after")
+        controller.thread_finished(state)
+
+    def stopped_at(block_id):
+        with controller.cond:
+            assert controller.cond.wait_for(
+                lambda: controller.location().get("block_id") == block_id,
+                timeout=3)
+
+    # 显式断点可以打断步过；随后 out 应回到调用者。
+    controller.add_breakpoint("block", "inside")
+    once = controller.add_breakpoint("block", "never", once=True)
+    assert once["once"] and controller.set_breakpoint_enabled(2, False)
+    assert not once["enabled"]
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        stopped_at("call")
+        assert controller.step_block("next")
+        stopped_at("inside")
+        assert controller.location()["depth"] == 2
+        controller.add_watch('sprite == "角色" and block_id == "inside"')
+        controller.add_watch('len(lst("不存在")) == 0')
+        controller.add_watch('sprite.upper()')
+        values = [value for _, value in controller.eval_watches()]
+        assert values[:2] == [True, True]
+        assert values[2].startswith("<error:")
+        assert controller.step_block("out")
+        stopped_at("after")
+        assert controller.step_block()
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert controller.location()["status"] == "pause_requested"
+    finally:
+        controller.shutdown()
+        thread.join(timeout=3)
+
+
+def test_vm_scpy_source_map_and_breakpoint(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    import pytest
+    from scpython.compiler import ProjectCompiler
+    from scratch_vm.cli import CommandShell, main
+    from scratch_vm.interpreter import VMThreadState
+    from scratch_writer import write_scratch_project
+
+    text = 'init:\n    name = "Stage"\n\nwhen green_flag:\n    say("hello")\n'
+    (tmp_path / 'stage.scpy').write_text(text, encoding='utf-8')
+    source_map = {'stale': ('unused.scpy', 1, 1)}
+    project = ProjectCompiler(str(tmp_path)).compile()
+    data = write_scratch_project(project, source_map=source_map)
+    assert 'stale' not in source_map
+    assert data == write_scratch_project(project)
+    block_id, = source_map
+    assert source_map[block_id] == ('stage.scpy', 5, 5)
+    assert 'source_path' not in json.dumps(data)
+    project_file = tmp_path / 'project.sb3'
+    with zipfile.ZipFile(project_file, 'w') as archive:
+        archive.writestr('project.json', json.dumps(data))
+
+    with load_project(str(project_file), source_map=source_map,
+                      source_texts={'stage.scpy': text}) as loaded:
+        runtime = SimpleNamespace(frame=0)
+        debug = DebugController(None, runtime, loaded.project,
+                                source_map=loaded.source_map,
+                                source_texts=loaded.source_texts,
+                                error_output=sys.stderr)
+        for invalid in ('stage.scpy', ':5', 'stage.scpy:0', 'stage.scpy:oops'):
+            with pytest.raises(ValueError, match='FILE:LINE'):
+                debug.add_breakpoint('source', invalid)
+        bp = debug.add_breakpoint('source', r'.\stage.scpy:05', once=True)
+        stmt = loaded.project.sprites[0].statements[0].next
+        assert stmt.extra['block_id'] == block_id
+        state = VMThreadState(1, SimpleNamespace(name='Stage'), 'green flag')
+        worker = threading.Thread(target=debug.before_statement, args=(state, stmt),
+                                  daemon=True)
+        worker.start()
+        try:
+            with debug.cond:
+                assert debug.cond.wait_for(lambda: debug.stopped, timeout=3)
+            position = debug.location()
+            assert position['source'] == 'stage.scpy:5'
+            assert position['source_column'] == 5
+            assert position['source_context'][-1] == '5:     say("hello")'
+            assert bp['hits'] == 1 and not bp['enabled']
+            shell = CommandShell(debug, runtime)
+            shell.dispatch('where')
+            shell.dispatch('trace 1')
+            debug.record_error(state, stmt, RuntimeError('演示错误'))
+            assert debug.errors[-1]['source'] == 'stage.scpy:5'
+            output = capsys.readouterr()
+            assert '5:     say("hello")' in output.out
+            assert 'source=stage.scpy:5' in output.out
+            assert '演示错误' not in output.out
+            assert 'source=stage.scpy:5' in output.err and '演示错误' in output.err
+        finally:
+            debug.shutdown()
+            worker.join(timeout=3)
+        assert not worker.is_alive()
+
+    args = [str(project_file), '--headless', '--no-audio', '--frames', '5',
+            '--break-source', 'stage.scpy:5', '--trace']
+    assert main(args, source_map=source_map) == 0
+    assert '断点命中（非交互模式，继续）: source: stage.scpy:5' in capsys.readouterr().out
+
+
+def test_vm_sb3_cannot_supply_source_map(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    import pytest
+    from scratch_vm.cli import main
+    from scratch_vm.interpreter import VMThreadState
+
+    body = block('looks_show', None, 'hat')
+    body['extra'] = {'source_path': 'ignored.scpy', 'source_line': 1,
+                     'block_id': 'ignored', 'opcode': 'ignored'}
+    data = vm_project({'hat': block('event_whenflagclicked', 'body', None,
+                                    top_level=True), 'body': body})
+    data['source_map'] = {'body': ['ignored.scpy', 1, 1]}
+    project_file = tmp_path / 'unmapped.sb3'
+    with zipfile.ZipFile(project_file, 'w') as archive:
+        archive.writestr('project.json', json.dumps(data))
+
+    with load_project(str(project_file)) as loaded:
+        assert loaded.source_map == loaded.source_texts == {}
+        stmt = loaded.project.sprites[1].statements[0].next
+        assert stmt.extra['block_id'] == 'body'
+        assert stmt.extra['opcode'] == 'looks_show'
+        assert 'source_path' not in stmt.extra
+        debug = DebugController(None, SimpleNamespace(frame=0), loaded.project)
+        with pytest.raises(ValueError, match='没有 ScPython 源码映射'):
+            debug.add_breakpoint('source', 'ignored.scpy:1')
+        state = VMThreadState(1, SimpleNamespace(name='Sprite1'), 'green flag')
+        debug.before_statement(state, stmt)
+        assert debug.recent_trace(1)[0]['source'] == ''
+
+    assert main([str(project_file), '--headless', '--no-audio',
+                 '--break-source', 'ignored.scpy:1']) == 2
+    assert '没有 ScPython 源码映射' in capsys.readouterr().err
+
+
+def test_vm_cli_loads_explicit_extension(tmp_path, capsys):
+    from scratch_vm.cli import main
+
+    project = tmp_path / "project.json"
+    project.write_text(json.dumps(vm_project({})), encoding="utf-8")
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(
+        'def register(registry):\n'
+        '    print("registered demo")\n'
+        '    registry.register("demo_value", lambda inputs, fields: 5)\n',
+        encoding="utf-8")
+    args = [str(project), "--headless", "--frames", "2", "--no-audio"]
+    assert main(args + ["--extension", str(plugin)]) == 0
+    assert "registered demo" in capsys.readouterr().out
+    assert main(args + ["--extension", str(tmp_path / "missing.py")]) == 2
+    assert "扩展加载失败" in capsys.readouterr().err
+
+
 def test_vm_overlay_headless():
     """VM-6 可视化面板在 headless 下禁用且不报错"""
     print("[测试94] VM overlay headless")

@@ -1039,6 +1039,26 @@ when green_flag:
             code = cli_main(['run', root, '--seconds', '0.4', '--trace', '3'])
         assert code == 0
         assert '[trace]' in buffer.getvalue()
+        assert 'source=Cat.scpy:6' in buffer.getvalue()
+
+        import json
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli_main(['run', root, '--frames', '4', '--trace', '3', '--json'])
+        assert code == 0
+        report = json.loads(buffer.getvalue())
+        assert report['frames'] == 4
+        assert any(row['source'] == 'Cat.scpy:6' for row in report['trace'])
+
+        starter = os.path.join(folder, 'starter')
+        assert cli_main(['init', starter]) == 0
+        assert cli_main(['check', starter]) == 0
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            assert cli_main(['run', starter, '--frames', '4', '--trace', '1', '--json']) == 0
+        report = json.loads(buffer.getvalue())
+        assert report['variables'][0]['variables']['score'] == 1
+        assert report['trace'][0]['source'] == 'stage.scpy:6'
 
     print("  [PASS] ScPython CLI 无头运行通过")
     return True
