@@ -8,6 +8,119 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _support import *
 
 
+def test_converter_rolls_back_after_publication_starts(tmp_path, monkeypatch):
+    import zipfile
+    import pytest
+    from converter import ScratchConverter
+
+    project = make_project({}, name='Runner')
+    project['targets'][0]['costumes'] = [{'name': 'first', 'md5ext': 'first.svg'}]
+    source = tmp_path / 'project.sb3'
+    output = tmp_path / 'main.py'
+    preserved = tmp_path / 'previous.py'
+    preserved.write_bytes(b'# previous output\n')
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.writestr('project.json', json.dumps(project))
+        archive.writestr('first.svg', b'<svg/>')
+
+    converter = ScratchConverter()
+    real_link = os.link
+    installed = []
+
+    def fail_at_entry(staged, destination):
+        if os.path.abspath(destination) == str(output):
+            assert (tmp_path / 'assets' / 'first.svg').read_bytes() == b'<svg/>'
+            assert any(path.endswith('.py') for path in installed)
+            raise OSError('simulated publication failure')
+        real_link(staged, destination)
+        installed.append(destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'link', fail_at_entry)
+        with pytest.raises(OSError, match='simulated publication failure'):
+            converter.scratch_to_python(source, output, split=True)
+    assert converter.last_status == 'failure'
+    assert converter.last_report['stage'] == 'publish'
+    assert converter.last_report['checks']['syntax'] == 'passed'
+    assert converter.last_report['published'] is False
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['previous.py', 'project.sb3']
+    assert preserved.read_bytes() == b'# previous output\n'
+
+    converter.scratch_to_python(source, output, split=True)
+    assert converter.last_status == 'success'
+    before = {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
+    with pytest.raises(FileExistsError):
+        converter.scratch_to_python(source, output, split=True)
+    assert converter.last_status == 'failure'
+    assert converter.last_report['code'] == 'output_conflict'
+    assert {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()} == before
+
+
+def test_converter_cli_reports_actual_skips_and_redacts_strict_failure(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    project = make_project({
+        'hat': block('event_whenflagclicked', 'unknown', top_level=True),
+        'unknown': block('sample_unknown', 'say', 'hat'),
+        'say': block('looks_say', parent='unknown', inputs={'MESSAGE': [1, [10, 'hello']]}),
+        'loose': block('sample_unused', top_level=True),
+    }, name='PrivateRole')
+    project['extensions'] = ['sample']  # Declared but has no bundled implementation.
+    source = tmp_path / 'project.JSON'
+    source.write_text(json.dumps(project), encoding='utf-8')
+    entry = Path(__file__).resolve().parents[1] / 'src' / 'converter.py'
+
+    def invoke(*arguments):
+        result = subprocess.run([sys.executable, str(entry), 'scratch2py',
+                                 '--json-report', *arguments],
+                                capture_output=True, text=True, encoding='utf-8', timeout=30)
+        assert len(result.stdout.splitlines()) == 1
+        assert result.stderr == ''
+        return result, json.loads(result.stdout)
+
+    result, report = invoke(str(source), '--no-bundle')
+    assert result.returncode == 3 and report['status'] == 'partial'
+    assert report['checks']['runtime_comparison'] == 'not_run'
+    assert report['checks']['unsupported']['by_target'] == [
+        {'target_index': 0, 'role': 'sprite', 'count': 2, 'semantic_effect': 'unknown'}]
+    assert 'hello' in (tmp_path / 'project.py').read_text(encoding='utf-8')
+
+    rejected = tmp_path / 'rejected.py'
+    result, report = invoke(str(source), str(rejected), '--strict', '--compatibility')
+    assert result.returncode == 2 and report['code'] == 'unsupported_blocks'
+    assert report['checks']['unsupported']['count'] == 2
+    assert not (tmp_path / 'rejected').exists()
+    assert all(secret not in result.stdout for secret in ('PrivateRole', 'sample_unknown', str(source)))
+    result, report = invoke(str(source), '--bundle', '--no-bundle')
+    assert result.returncode == 2 and report['code'] == 'invalid_arguments'
+
+
+def test_converter_budget_and_compile_failures_do_not_publish(tmp_path, monkeypatch):
+    import pytest
+    import converter as module
+
+    converter = module.ScratchConverter()
+    source = tmp_path / 'project.json'
+    output = tmp_path / 'never.py'
+    source.write_text(json.dumps(make_project({
+        'hat': block('event_whenflagclicked', 'say', top_level=True),
+        'say': block('looks_say', parent='hat'),
+    })), encoding='utf-8')
+    for limits in ({'max_json_depth': 2}, {'max_json_nodes': 10}, {'max_ir_nodes': 1}):
+        with pytest.raises(ValueError):
+            converter.scratch_to_python(source, output, **limits)
+        assert converter.last_report['code'] == 'budget_exceeded'
+        assert converter.last_status == 'failure'
+    monkeypatch.setattr(module, 'generate_modules', lambda *args: ('pass', {'part.py': 'def'}))
+    with pytest.raises(SyntaxError):
+        converter.scratch_to_python(source, split=True)
+    assert converter.last_report['checks']['syntax'] == 'failed'
+    assert converter.last_report['checks']['runtime_comparison'] == 'not_run'
+    assert converter.last_status == 'failure'
+    assert not output.exists()
+
+
 def test_scratch_runtime_semantics():
     """生成的辅助函数必须复刻Scratch类型转换与边界行为"""
     print("[测试19] Scratch运行时语义")

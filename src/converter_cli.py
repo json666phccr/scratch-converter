@@ -5,11 +5,13 @@
 ``python converter.py ...`` 仍由 converter.py 末尾转发到这里。
 """
 
+import argparse
 import json
 import os
 import sys
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
-from convert_log import LOG
+from convert_log import LEVELS, LOG
 from converter import ScratchConverter
 from python_generator import generate_python
 from scratch_parser import parse_scratch_project
@@ -43,10 +45,127 @@ def _extract_log_args(args):
     return rest, level, log_file
 
 
+class _ScratchArguments(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise ValueError('预算必须为非负整数')
+    return number
+
+
+def _scratch2py(args):
+    parser = _ScratchArguments(prog='converter.py scratch2py', allow_abbrev=False,
+                               add_help=False)
+    parser.add_argument('-h', '--help', action='store_true')
+    parser.add_argument('input_path', nargs='?')
+    parser.add_argument('output_path', nargs='?')
+    parser.add_argument('--split', action='store_true')
+    bundling = parser.add_mutually_exclusive_group()
+    bundling.add_argument('--bundle', dest='bundle', action='store_true', default=True)
+    bundling.add_argument('--no-bundle', dest='bundle', action='store_false')
+    parser.add_argument('--compatibility', action='store_true')
+    parser.add_argument('--strict', action='store_true', help='优先于兼容模式')
+    parser.add_argument('--json-report', action='store_true', help='标准输出仅写一份 JSON 报告')
+    for option in ('entries', 'asset-bytes', 'total-bytes', 'json-depth', 'json-nodes',
+                   'blocks', 'ir-depth', 'ir-nodes'):
+        parser.add_argument('--max-' + option, type=_nonnegative, default=argparse.SUPPRESS)
+    logging = parser.add_mutually_exclusive_group()
+    logging.add_argument('-v', '--verbose', dest='log_level', action='store_const', const='debug')
+    logging.add_argument('--quiet', dest='log_level', action='store_const', const='quiet')
+    logging.add_argument('--log-level', type=str.lower, choices=LEVELS)
+    parser.add_argument('--log-file', '--log', help='写入新日志文件（不覆盖已有文件）')
+    converter = ScratchConverter()
+    report = converter.conversion_report('arguments', 'invalid_arguments', '命令参数无效')
+    # Detect the mode even when argparse rejects other flags; honor literal paths after --.
+    json_report = '--json-report' in args[:args.index('--') if '--' in args else len(args)]
+    previous = LOG.level, LOG.stream, LOG.timestamps
+    with ExitStack() as stack:
+        debug = False
+        try:
+            options = vars(parser.parse_args(args))
+            options.pop('json_report')
+            show_help = options.pop('help')
+            input_path = options.pop('input_path')
+            output_path = options.pop('output_path')
+            level = options.pop('log_level')
+            log_file = options.pop('log_file')
+            if show_help:
+                parser.print_help(sys.stderr if json_report else sys.stdout)
+                report.update(status='success', code='help', message='已显示命令帮助')
+            else:
+                if not input_path:
+                    raise ValueError('缺少输入文件')
+                output_path = output_path or os.path.splitext(input_path)[0] + '.py'
+                report = converter.conversion_report('logging', 'logging_failed', '无法打开日志文件')
+                stream = (stack.enter_context(open(log_file, 'x', encoding='utf-8'))
+                          if log_file else (sys.stderr if json_report else sys.stdout))
+                LOG.configure(level=level or ('warning' if json_report else None),
+                              stream=stream, timestamps=bool(log_file))
+                # Full exception details require an explicit debug option.
+                debug = level == 'debug'
+                if LOG.debug_enabled and not debug:
+                    LOG.configure(level='info')
+                if not json_report:
+                    LOG.info('[Scratch -> Python] 正在转换')
+                with open(os.devnull, 'w', encoding='utf-8') as quiet:
+                    with redirect_stdout(stream if debug else quiet), redirect_stderr(
+                            stream if debug else quiet):
+                        converter.scratch_to_python(input_path, output_path, **options)
+                report = converter.last_report
+                if not json_report and report['published']:
+                    path = converter._bundle_paths(output_path)[1] if options['bundle'] else output_path
+                    LOG.info('  Python代码已保存: %s' % path)
+                    LOG.info('[转换完成] %s' % report['message'])
+                if not json_report and report['status'] == 'partial':
+                    checks = report['checks']
+                    LOG.warning('转换部分完成：缺少素材 %d 个，未支持积木 %d 个' % (
+                        checks['assets']['missing_count'], checks['unsupported']['count']))
+        except Exception as error:
+            report = getattr(converter, 'last_report', report)
+            if debug:
+                try:
+                    LOG.exception(error, '转换失败')
+                except (OSError, UnicodeError):
+                    pass
+            if not json_report:
+                # If opening/writing the log failed, the safe summary still goes to stderr.
+                print('转换失败 [%s]: %s' % (report['code'], report['message']), file=sys.stderr)
+        finally:
+            LOG.level, LOG.stream, LOG.timestamps = previous
+    if json_report:
+        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+        return {'success': 0, 'failure': 2, 'partial': 3}[report['status']]
+    if report['status'] == 'failure':
+        return 1 if report['stage'] == 'arguments' else 2
+    return 0
+
+
 def main():
     """命令行入口"""
+    raw_args = sys.argv[1:]
+    prefix = []
+    # Keep supporting global logging flags before the command without accepting
+    # other unrecognized tokens or stripping flags after the option terminator.
+    index = 0
+    while index < len(raw_args):
+        arg = raw_args[index]
+        if arg == 'scratch2py':
+            sys.exit(_scratch2py(prefix + raw_args[index + 1:]))
+        if arg in ('--log-level', '--log-file', '--log') and index + 1 < len(raw_args):
+            prefix.extend(raw_args[index:index + 2])
+            index += 2
+        elif arg in ('-v', '--verbose', '--quiet', '--json-report') or arg.startswith(
+                ('--log-level=', '--log-file=', '--log=')):
+            prefix.append(arg)
+            index += 1
+        else:
+            break
     converter = ScratchConverter()
-    args, log_level, log_file = _extract_log_args(sys.argv[1:])
+    args, log_level, log_file = _extract_log_args(raw_args)
     try:
         LOG.configure(level=log_level, path=log_file,
                       timestamps=bool(log_file))
@@ -93,19 +212,7 @@ def _dispatch(converter, args):
     command = args[0]
 
     if command == 'scratch2py':
-        args = args[1:]
-        split = '--split' in args
-        bundle = '--no-bundle' not in args
-        args = [item for item in args
-                if item not in ('--split', '--bundle', '--no-bundle')]
-        if not args:
-            print("用法: python converter.py scratch2py <input.sb3> [output.py] "
-                  "[--split] [--no-bundle]")
-            sys.exit(1)
-        input_path = args[0]
-        output_path = args[1] if len(args) > 1 else input_path.replace('.sb3', '.py').replace('.json', '.py')
-        converter.scratch_to_python(input_path, output_path, split=split,
-                                    bundle=bundle)
+        sys.exit(_scratch2py(args[1:]))
 
     elif command == 'py2scratch':
         args = args[1:]

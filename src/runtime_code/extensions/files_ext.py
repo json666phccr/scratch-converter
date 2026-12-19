@@ -9,7 +9,7 @@ def _files_download_dir():
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:
-        return os.getcwd()
+        return None
     return path
 
 
@@ -19,44 +19,24 @@ def _files_save(data, filename, directory=None):
     name = os.path.basename(_sc_str(filename).replace('\\', '/')).strip()
     if not name:
         name = 'download.txt'
+    if not _asset_basename_allowed(name) or len(data) > _ASSET_INPUT_LIMIT:
+        return ''
     folder = directory or _files_download_dir()
+    if folder is None:
+        return ''
     try:
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, name)
-        with open(path, 'wb') as handle:
+        with open(path, 'xb') as handle:
             handle.write(data)
     except OSError:
         return ''
     return path
 
 
-def _files_decode_data_url(url):
-    """解析 data: URL；不是 data URL 时返回 None"""
-    import base64
-    text = _sc_str(url)
-    if not text.lower().startswith('data:'):
-        return None
-    header, _, payload = text[5:].partition(',')
-    try:
-        if ';base64' in header.lower():
-            return base64.b64decode(payload)
-        from urllib.parse import unquote_to_bytes
-        return unquote_to_bytes(payload)
-    except Exception:
-        return None
-
-
-def _files_fetch(url):
-    """读取 URL 内容；支持 data: URL 与 http(s)"""
-    data = _files_decode_data_url(url)
-    if data is not None:
-        return data
-    try:
-        import urllib.request
-        with urllib.request.urlopen(_sc_str(url), timeout=20) as response:
-            return response.read()
-    except Exception:
-        return None
+def _files_fetch(url, allow_network=False):
+    """读取 data: URL 或授权后的 HTTP(S) 内容。"""
+    return _bounded_url_data(url, allow_network)[0]
 
 
 def _files_pick_file(extension, as_mode):
@@ -105,6 +85,8 @@ def _extension_files(runtime, sprite, opcode, inputs, fields):
             _ext_input(inputs, fields, 'MODE', 'mode', default='modal'))
         return 0
     if 'showpicker' in key:
+        if not _host_file_allowed(runtime, 'read'):
+            return ''
         # 有 as 参数的积木才有这个输入，没有时按文本读取
         as_mode = _ext_input(inputs, fields, 'AS', 'as', default='text')
         extension = _sc_str(
@@ -113,14 +95,18 @@ def _extension_files(runtime, sprite, opcode, inputs, fields):
             return ''
         return _files_pick_file(extension, as_mode)
     if key.endswith('downloadurl'):
+        if not _host_file_allowed(runtime, 'write'):
+            return 0
         url = _sc_str(_ext_input(inputs, fields, 'URL', 'url', default=''))
         name = _sc_str(
             _ext_input(inputs, fields, 'FILE', 'file', default='download.txt'))
-        data = _files_fetch(url)
+        data = _files_fetch(url, allow_network=runtime.capabilities.get('network', False))
         if data is not None:
             _files_save(data, name, getattr(runtime, '_files_download_dir', None))
         return 0
     if key.endswith('download'):
+        if not _host_file_allowed(runtime, 'write'):
+            return 0
         text = _sc_str(_ext_input(inputs, fields, 'TEXT', 'text', default=''))
         name = _sc_str(
             _ext_input(inputs, fields, 'FILE', 'file', default='save.txt'))

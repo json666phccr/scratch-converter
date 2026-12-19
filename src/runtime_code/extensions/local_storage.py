@@ -46,6 +46,8 @@ def _localstorage_save(runtime):
 
 def _extension_local_storage(runtime, sprite, opcode, inputs, fields):
     """localstorage：持久化键值存储"""
+    if not runtime.capabilities.get('local_storage', False):
+        return '' if str(opcode).lower().endswith('get') else 0
     key = str(opcode).lower().replace('_', '')
     if key.endswith('setprojectid'):
         namespace = _sc_str(_ext_input(inputs, fields, 'ID', 'id', default=''))

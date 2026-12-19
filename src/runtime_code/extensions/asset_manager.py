@@ -48,27 +48,10 @@ def _asset_target(runtime, sprite, name):
     return runtime.find_sprite(text)
 
 
-def _asset_fetch(url):
-    """读取 URL，返回 (字节, MIME)；失败返回 (None, '')"""
-    text = _sc_str(url)
-    if text.lower().startswith('data:'):
-        header, _, payload = text[5:].partition(',')
-        mime = header.split(';', 1)[0].strip().lower()
-        try:
-            if ';base64' in header.lower():
-                import base64
-                return base64.b64decode(payload), mime
-            from urllib.parse import unquote_to_bytes
-            return unquote_to_bytes(payload), mime
-        except Exception:
-            return None, ''
-    try:
-        import urllib.request
-        with urllib.request.urlopen(text, timeout=20) as response:
-            mime = response.headers.get('Content-Type', '')
-            return response.read(), mime.split(';', 1)[0].strip().lower()
-    except Exception:
+def _asset_fetch(runtime, url):
+    if not _host_file_allowed(runtime, 'write'):
         return None, ''
+    return _bounded_url_data(url, runtime.capabilities.get('network', False))
 
 
 def _asset_guess_format(data, mime, url, kind):
@@ -103,18 +86,29 @@ def _asset_guess_format(data, mime, url, kind):
 
 def _asset_store(runtime, data, fmt):
     """按内容哈希写入素材目录，返回 md5.ext 文件名"""
+    if (not _host_file_allowed(runtime, 'write') or not data
+            or len(data) > _ASSET_INPUT_LIMIT or fmt not in _ASSET_MIME):
+        return ''
     import hashlib
     import os
     digest = hashlib.md5(data).hexdigest()
     filename = '%s.%s' % (digest, fmt)
+    scoped = runtime.project_assets_only
+    path = (runtime._project_asset_path(filename) if scoped else
+            os.path.join(runtime.assets_dir, filename))
+    if path is None:
+        return ''
     try:
         os.makedirs(runtime.assets_dir, exist_ok=True)
-        path = os.path.join(runtime.assets_dir, filename)
-        if not os.path.exists(path):
-            with open(path, 'wb') as handle:
-                handle.write(data)
+        with open(path, 'xb') as handle:
+            handle.write(data)
+    except FileExistsError:
+        if runtime.asset_bytes(filename) != data:
+            return ''
     except OSError:
         return ''
+    if scoped:
+        runtime._added_asset_names.add(filename)
     # 新增素材后清掉同名缓存，后续绘制/播放会重新加载
     runtime._asset_path_cache.pop(filename, None)
     runtime._costume_kind.pop(filename, None)
@@ -128,12 +122,8 @@ def _asset_store(runtime, data, fmt):
 
 def _asset_valid_costume(data, fmt):
     if fmt == 'svg':
-        return b'<svg' in data[:4096].lower()
-    try:
-        image = pygame.image.load(io.BytesIO(data))
-        return image is not None
-    except Exception:
-        return False
+        return _svg_preflight(data, 1.0) is not None
+    return fmt in ('png', 'jpg', 'bmp', 'gif', 'webp') and _load_bounded_raster(data) is not None
 
 
 def _asset_refresh_backdrops(runtime, sprite):
@@ -195,6 +185,8 @@ def _asset_id(filename):
 
 
 def _asset_data_uri(runtime, filename):
+    if not (runtime.project_assets_only or _host_file_allowed(runtime, 'read')):
+        return ''
     data = runtime.asset_bytes(filename)
     if data is None:
         return ''
@@ -205,7 +197,7 @@ def _asset_data_uri(runtime, filename):
 
 
 def _asset_add_costume(runtime, sprite, url, name):
-    data, mime = _asset_fetch(url)
+    data, mime = _asset_fetch(runtime, url)
     if not data:
         return 0
     fmt = _asset_guess_format(data, mime, url, 'costume')
@@ -226,10 +218,12 @@ def _asset_add_costume(runtime, sprite, url, name):
 
 
 def _asset_add_sound(runtime, sprite, url, name):
-    data, mime = _asset_fetch(url)
+    data, mime = _asset_fetch(runtime, url)
     if not data:
         return 0
     fmt = _asset_guess_format(data, mime, url, 'sound')
+    if fmt not in ('wav', 'mp3') or not _audio_allowed(data):
+        return 0
     filename = _asset_store(runtime, data, fmt)
     if not filename:
         return 0

@@ -24,6 +24,42 @@ def _tiny_png(color=(255, 0, 0, 255), size=(40, 40)):
     return buffer.getvalue()
 
 
+def test_generated_runtime_scopes_project_asset_reads_and_writes(tmp_path, monkeypatch):
+    import hashlib
+
+    project = make_project({}, name='ScopedAssets')
+    project['extensions'] = ['lmsAssets', 'lmsLooksPlus']
+    project['targets'][0]['costumes'] = [{'name': 'first', 'md5ext': 'first.png'}]
+    ns = {'__file__': str(tmp_path / 'generated.py')}
+    exec(compile(generate_python(parse_scratch_project(project)), '<generated>', 'exec'), ns)
+    payload = _tiny_png(size=(3, 2))
+    (tmp_path / 'first.png').write_bytes(payload)
+    root = tmp_path / 'assets'
+    root.mkdir()
+    (root / 'unlisted.png').write_bytes(payload)
+    rt = ns['ScratchRuntime'](headless=True, audio=False, project_assets_only=True)
+    try:
+        assert rt.asset_bytes('first.png') is None
+        (root / 'first.png').write_bytes(payload)
+        assert rt.get_sprite_image('first.png').get_size() == (3, 2)
+        assert ns['_asset_data_uri'](rt, 'first.png').startswith('data:image/png;base64,')
+        assert ns['_asset_data_uri'](rt, 'unlisted.png') == ''
+        path = root / (hashlib.md5(payload).hexdigest() + '.png')
+        assert ns['_asset_store'](rt, payload, 'png') == ''
+        assert not path.exists()
+        rt.capabilities['host_file_write'] = True
+        assert ns['_asset_store'](rt, payload, 'png') == path.name
+        assert rt.asset_bytes(path.name) == payload
+        rt.costume_cache.clear()
+        rt.costume_cache_scales.clear()
+        monkeypatch.setitem(ns, '_IMAGE_MAX_PIXELS', 1)
+        assert rt.get_sprite_image('first.png', [1024, 4]) is None
+        monkeypatch.setitem(ns, '_IMAGE_MAX_PIXELS', 16)
+        assert rt.get_sprite_image('first.png').get_size() == (3, 2)
+    finally:
+        rt.shutdown()
+
+
 def test_files_extension():
     """Files 扩展：下载文本 / data URL，打开模式与无头模式选择文件"""
     print("[测试84] Files 文件扩展")
@@ -42,7 +78,9 @@ def test_files_extension():
 
     namespace = {}
     exec(compile(code, "<generated>", "exec"), namespace)
-    runtime = namespace["ScratchRuntime"](headless=True, audio=False)
+    runtime = namespace["ScratchRuntime"](
+        headless=True, audio=False,
+        capabilities={'host_file_read': True, 'host_file_write': True})
     sprite = namespace["FilesSprite"]()
     runtime.add_sprite(sprite)
     download_dir = tempfile.mkdtemp()
@@ -198,8 +236,12 @@ def test_asset_manager_extension():
     print("[测试86] Asset Manager 资源管理")
 
     assets = tempfile.mkdtemp()
-    wav_url = 'data:audio/wav;base64,' + base64.b64encode(
-        b'RIFF\x24\x00\x00\x00WAVEfmt ').decode()
+    import wave
+    payload = io.BytesIO()
+    with wave.open(payload, 'wb') as sound:
+        sound.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+        sound.writeframes(b'\x00\x00' * 80)
+    wav_url = 'data:audio/wav;base64,' + base64.b64encode(payload.getvalue()).decode()
     project = make_project({
         "b1": block("event_whenflagclicked", "b2", None, top_level=True),
         "b2": block("lmsAssets_addSound", "b3", "b1",
@@ -232,7 +274,8 @@ def test_asset_manager_extension():
     namespace = {}
     exec(compile(code, "<generated>", "exec"), namespace)
     runtime = namespace["ScratchRuntime"](
-        headless=True, audio=False, assets_dir=assets)
+        headless=True, audio=False, assets_dir=assets,
+        capabilities={'host_file_read': True, 'host_file_write': True})
     sprite = namespace["AssetSprite"]()
     runtime.add_sprite(sprite)
     try:
@@ -278,8 +321,6 @@ def test_asset_manager_extension():
         assert [c['name'] for c in sprite.costumes] == ['renamed']
         assert sprite.costume_number == 1
 
-        wav_url = 'data:audio/wav;base64,' + base64.b64encode(
-            b'RIFF\x24\x00\x00\x00WAVEfmt ').decode()
         call('lmsAssets_addSound', {'URL': wav_url, 'NAME': 'beep'})
         assert json.loads(call('lmsAssets_getAllSounds')) == ['beep']
         assert call('lmsAssets_getSoundAtIndex', {'INDEX': 1}) == 'beep'

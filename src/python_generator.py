@@ -29,12 +29,10 @@ def _walk_container(value, walk_expr, seen):
     """遍历 extra/inputs 里嵌套的表达式容器"""
     if isinstance(value, Expr):
         walk_expr(value)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                _walk_container(item[1], walk_expr, seen)
-            else:
-                _walk_container(item, walk_expr, seen)
+    elif isinstance(value, (dict, list, tuple)) and id(value) not in seen:
+        seen.add(id(value))
+        for item in (value.values() if isinstance(value, dict) else value):
+            _walk_container(item, walk_expr, seen)
 
 
 # 超过这个元素数量的大列表改用 JSON 字符串解析：
@@ -186,18 +184,59 @@ class PythonGenerator:
             assemble_extensions(used, extra_roots=extra)
 
     @staticmethod
-    def _collect_extensions(project: ProjectIR):
+    def _collect_capabilities(project: ProjectIR):
+        calls = {}
+        used, _has_hat = PythonGenerator._collect_extensions(
+            project, include_microphone=True, calls=calls)
+        capabilities = set()
+        files = calls.get('files', ())
+        if 'files' in used:
+            if not files or any('showpicker' in key for key in files):
+                capabilities.add('host_file_read')
+            if not files or any(key.endswith(('download', 'downloadurl')) for key in files):
+                capabilities.add('host_file_write')
+            if not files or any(key.endswith('downloadurl') for key in files):
+                capabilities.add('network')
+        assets = calls.get('lmsassets', ())
+        if 'lmsassets' in used and (not assets or any(
+                key.endswith(('addcostume', 'addsound')) for key in assets)):
+            capabilities.update(('host_file_write', 'network'))
+        if 'localstorage' in used:
+            capabilities.add('local_storage')
+        for name in used.intersection(('text2speech', 'speech')):
+            speech = calls.get(name, ())
+            if not speech or any('speak' in key for key in speech):
+                capabilities.add('subprocess')
+        if 'clipboard' in used:
+            capabilities.add('clipboard')
+        if ('_microphone' in used or any(
+                monitor.get('opcode') == 'sensing_loudness'
+                for monitor in project.monitors)):
+            capabilities.add('microphone')
+        return sorted(capabilities)
+
+    @staticmethod
+    def _collect_extensions(project: ProjectIR, include_microphone=False, calls=None):
         """收集项目声明/实际用到的扩展命名空间，以及是否存在扩展帽子"""
         used = {str(item).lower() for item in (project.extensions or ())}
         seen = set()
         has_hat = [False]
+
+        def record(extra):
+            namespace = str(extra.get('namespace') or '').lower()
+            used.add(namespace)
+            if calls is not None:
+                opcode = str(extra.get('opcode') or '').lower().replace('_', '')
+                calls.setdefault(namespace, set()).add(opcode)
 
         def walk_expr(expr):
             if expr is None or id(expr) in seen:
                 return
             seen.add(id(expr))
             if expr.type == ExprType.EXTENSION_CALL:
-                used.add(str(expr.extra.get('namespace') or '').lower())
+                record(expr.extra)
+            elif include_microphone and expr.type == ExprType.LOUDNESS:
+                used.add('_microphone')
             for child in (expr.left, expr.right):
                 walk_expr(child)
             for child in list(expr.children) + list(expr.args):
@@ -211,11 +250,15 @@ class PythonGenerator:
             seen.add(id(stmt))
             if stmt.type == BlockType.EXTENSION_HAT:
                 has_hat[0] = True
-                used.add(str(stmt.extra.get('namespace') or '').lower())
+                record(stmt.extra)
             elif stmt.type == BlockType.EXTENSION:
-                used.add(str(stmt.extra.get('namespace') or '').lower())
-            walk_expr(stmt.value)
-            walk_expr(stmt.condition)
+                record(stmt.extra)
+            if include_microphone and (stmt.type == BlockType.WHEN_LOUDNESS or (
+                    stmt.type == BlockType.WHEN_GREATER_THAN
+                    and str(stmt.extra.get('menu', '')).lower() == 'loudness')):
+                used.add('_microphone')
+            for expr in (stmt.value, stmt.condition, stmt.target, stmt.expr):
+                walk_expr(expr)
             for value in (stmt.extra or {}).values():
                 _walk_container(value, walk_expr, seen)
             for child in stmt.body:
@@ -242,6 +285,9 @@ class PythonGenerator:
         lines.append("由 scratch-converter 自动生成")
         lines.append('"""')
         lines.append("")
+        capabilities = self._collect_capabilities(project)
+        lines.append('# 所需宿主能力: ' + ', '.join(capabilities or ['无']))
+        lines.append('# 默认拒绝；运行时可用 --allow-* 分项授权；不构成系统沙箱')
         if project.warnings:
             summary = ', '.join(f"{opcode} x{count}"
                                 for opcode, count in sorted(project.warnings.items()))
@@ -326,7 +372,10 @@ class PythonGenerator:
             files[module_name + ".py"] = "\n".join(lines)
             sprite_modules.append((module_name, class_name))
 
+        capabilities = self._collect_capabilities(project)
         entry_lines = list(header)
+        entry_lines.append('# 所需宿主能力: ' + ', '.join(capabilities or ['无']))
+        entry_lines.append('# 默认拒绝；运行时可用 --allow-* 分项授权；不构成系统沙箱')
         entry_lines.append("import os")
         entry_lines.append("import sys")
         entry_lines.append("import random")
@@ -396,6 +445,20 @@ class PythonGenerator:
         lines.append("except NameError:")
         lines.append("    _SCRIPT_DIR = os.getcwd()")
         lines.append("ASSETS_DIR = _SCRIPT_DIR")
+        asset_names = set()
+        targets = list(project.sprites)
+        if project.stage is not None:
+            targets.append(project.stage)
+        for target in targets:
+            for costume in target.costumes:
+                name = costume.get('md5ext') or costume.get('name')
+                if isinstance(name, str) and name:
+                    asset_names.add(name)
+            for sound in target.sounds:
+                name = sound.get('md5ext')
+                if isinstance(name, str) and name:
+                    asset_names.add(name)
+        lines.append(f"PROJECT_ASSET_NAMES = {tuple(sorted(asset_names))!r}")
 
         stage_costume = ''
         backdrops = []
@@ -1365,6 +1428,14 @@ class PythonGenerator:
         lines.append("    parser.add_argument('--trace', action='store_true', help='打印事件/脚本/过程调用')")
         lines.append("    parser.add_argument('--no-audio', action='store_true', help='禁用声音')")
         lines.append("    parser.add_argument('--assets', help='覆盖素材目录')")
+        lines.append("    parser.add_argument('--allow-host-files', action='store_true', help='同时授权宿主文件选择与写入（兼容选项）')")
+        lines.append("    parser.add_argument('--allow-host-file-read', action='store_true', help='授权宿主文件选择与读取')")
+        lines.append("    parser.add_argument('--allow-host-file-write', action='store_true', help='授权下载和新增素材写入')")
+        lines.append("    parser.add_argument('--allow-clipboard', action='store_true', help='授权系统剪贴板访问')")
+        lines.append("    parser.add_argument('--allow-microphone', action='store_true', help='授权麦克风输入')")
+        lines.append("    parser.add_argument('--allow-local-storage', action='store_true', help='授权本地持久存储')")
+        lines.append("    parser.add_argument('--allow-network', action='store_true', help='授权网络访问')")
+        lines.append("    parser.add_argument('--allow-speech', '--allow-subprocess', dest='allow_speech', action='store_true', help='仅授权系统语音朗读（包括语音子进程）')")
         lines.append("    parser.add_argument('--interpolation', action='store_true', help='TurboWarp插值')")
         lines.append("    parser.add_argument('--turbo', action='store_true', help='Turbo模式')")
         lines.append("    parser.add_argument('--no-fencing', dest='fencing', action='store_false', help='移除舞台边界限制')")
@@ -1437,13 +1508,22 @@ class PythonGenerator:
         lines.append("            parser.error('--stage-size 格式应为 WIDTHxHEIGHT')")
         lines.append("    runtime = ScratchRuntime(")
         lines.append("        headless=args.headless, fps=args.fps, trace=args.trace,")
-        lines.append("        audio=not args.no_audio, assets_dir=args.assets,")
+        lines.append("        audio=not args.no_audio, assets_dir=args.assets, project_assets_only=True,")
         lines.append("        interpolation=args.interpolation, turbo=args.turbo,")
         lines.append("        fencing=args.fencing, infinite_clones=args.infinite_clones,")
         lines.append("        misc_limits=args.misc_limits, hq_pen=args.hq_pen,")
         lines.append("        stage_size=stage_size, warp_timer=args.warp_timer,")
         lines.append("        disable_compiler=args.disable_compiler,")
-        lines.append("        maximize=not args.windowed)")
+        lines.append("        maximize=not args.windowed,")
+        lines.append("        capabilities={")
+        lines.append("            'host_file_read': args.allow_host_file_read or args.allow_host_files,")
+        lines.append("            'host_file_write': args.allow_host_file_write or args.allow_host_files,")
+        lines.append("            'clipboard': args.allow_clipboard,")
+        lines.append("            'microphone': args.allow_microphone,")
+        lines.append("            'local_storage': args.allow_local_storage,")
+        lines.append("            'network': args.allow_network,")
+        lines.append("            'subprocess': args.allow_speech,")
+        lines.append("        })")
         lines.append("")
 
         # 实例名必须避开类名和 main() 里的局部变量名。

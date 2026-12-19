@@ -15,13 +15,18 @@ Scratch 3.0 <-> 高级语言 双向转换器
 """
 
 import json
+import math
 import os
 import zipfile
 import tempfile
+import warnings
 from typing import Optional
 
-from ir import ProjectIR, SpriteIR
-from scratch_parser import load_scratch_file, parse_scratch_project
+from ir import Expr, ProjectIR, SpriteIR, Statement
+from scratch_parser import (
+    ScratchBudgetError, ScratchParser, load_bounded_json, load_scratch_file,
+    parse_scratch_project,
+)
 from scratch_writer import write_scratch_project, save_scratch_file
 from python_generator import generate_python, save_python, generate_modules
 from python_parser import (parse_python_code, parse_python_file,
@@ -68,90 +73,148 @@ def _log_project(project: ProjectIR):
 class ScratchConverter:
     """Scratch 3.0 双向转换器"""
 
+    @staticmethod
+    def conversion_report(stage, code, message):
+        return {
+            'schema_version': 1, 'status': 'failure', 'stage': stage,
+            'code': code, 'message': message, 'published': False,
+            'checks': {
+                'syntax': 'not_checked',
+                'assets': {'status': 'not_checked', 'present_count': None,
+                           'missing_count': None},
+                'unsupported': {'status': 'not_checked', 'count': None, 'by_target': [],
+                                'scope': 'parser_detected'},
+                'runtime_comparison': 'not_run',
+            },
+        }
+
     def scratch_to_python(self, sb3_path: str, py_path: Optional[str] = None,
-                          split: bool = False, bundle: bool = False) -> str:
-        """
-        将Scratch项目(.sb3)转换为Python代码
+                          split: bool = False, bundle: bool = False,
+                          compatibility: bool = False, strict: bool = False,
+                          max_entries: int = 10000,
+                          max_asset_bytes: int = 64 * 1024 * 1024,
+                          max_total_bytes: int = 256 * 1024 * 1024,
+                          max_json_depth: int = 64, max_json_nodes: int = 500000,
+                          max_ir_depth: int = 80, max_ir_nodes: int = 100000,
+                          max_blocks: int = 50000) -> str:
+        """生成并静态检查 Python；每次调用重置诊断，失败时保留阶段并原样抛出异常。"""
+        report = self.last_report = self.conversion_report(
+            'arguments', 'invalid_arguments', '转换参数无效')
+        self.last_status = report['status']
 
-        Args:
-            sb3_path: .sb3文件路径
-            py_path: 输出.py文件路径(可选)
-            split: 是否生成模块化多文件（入口 + 运行时 + 每个角色一个模块）
-            bundle: 是否生成独立项目文件夹（<项目名>/<项目名>.py + assets），
-                    避免同一目录下多个项目的素材互相覆盖
+        def stage(name, code, message, label):
+            report.update(stage=name, code=code, message=message)
+            LOG.debug('开始: ' + label)
 
-        Returns:
-            生成的Python代码字符串（split 时为入口文件内容）
-        """
-        print(f"[Scratch -> Python] 正在转换: {sb3_path}")
-        LOG.debug('输入文件: %s' % os.path.abspath(sb3_path))
+        try:
+            for limit in (max_entries, max_asset_bytes, max_total_bytes, max_json_depth,
+                          max_json_nodes, max_ir_depth, max_ir_nodes, max_blocks):
+                if type(limit) is not int or limit < 0:
+                    raise ValueError('预算必须为非负整数')
+            output_path = os.fspath(py_path) if py_path is not None else None
+            project_dir = None
+            if output_path and bundle:
+                project_dir, output_path = self._bundle_paths(output_path)
+            stage('input', 'invalid_input', '无法读取项目或项目结构无效', '读取项目')
+            project_data, assets, missing_assets = self._read_conversion_input(
+                os.fspath(sb3_path), compatibility and not strict, max_entries,
+                max_asset_bytes, max_total_bytes, max_json_depth, max_json_nodes, max_blocks)
+            report['checks']['assets'].update(
+                status='missing' if missing_assets else 'complete',
+                present_count=len(assets), missing_count=len(missing_assets))
+            if missing_assets and (strict or not compatibility):
+                stage('assets', 'missing_assets', '缺少引用素材', '检查素材')
+                raise ValueError(report['message'])
 
-        output_path = py_path
-        project_dir = None
-        if py_path and bundle:
-            project_dir, output_path = self._bundle_paths(py_path)
+            stage('parse', 'invalid_project', '无法解析项目积木', '解析为 IR')
+            parser = ScratchParser(max_ir_depth=min(max_ir_depth, 80),
+                                   max_ir_nodes=max_ir_nodes,
+                                   max_json_depth=max_json_depth,
+                                   max_json_nodes=max_json_nodes,
+                                   bundled_extensions_only=True)
+            ir = parser.parse_project(project_data)
+            skipped_counts = {}
+            for index, _, _, count in parser.unsupported_by_target:
+                skipped_counts[index] = skipped_counts.get(index, 0) + count
+            skipped = [dict(target_index=index, count=count, semantic_effect='unknown',
+                            role='stage' if project_data['targets'][index].get('isStage') else 'sprite')
+                       for index, count in sorted(skipped_counts.items())]
+            report['checks']['unsupported'].update(
+                status='present' if skipped else 'none',
+                count=sum(skipped_counts.values()), by_target=skipped)
+            if skipped and strict:
+                stage('unsupported', 'unsupported_blocks', '严格模式拒绝存在未支持积木的项目',
+                      '检查未支持积木')
+                raise ValueError(report['message'])
+            stage('ir', 'invalid_ir', '中间表示校验失败', '校验 IR')
+            self._validate_ir_budget(ir, max_ir_depth, max_ir_nodes)
+            if LOG.debug_enabled:
+                _log_project(ir)
 
-        # 1. 读取sb3文件（ZIP格式）
-        with LOG.stage('读取项目'):
-            project_data = self._read_sb3(sb3_path)
-        LOG.debug('project.json: targets=%d, monitors=%d, extensions=%d'
-                  % (len(project_data.get('targets') or []),
-                     len(project_data.get('monitors') or []),
-                     len(project_data.get('extensions') or [])))
-
-        # 2. 解析为IR
-        with LOG.stage('解析为 IR'):
-            ir = parse_scratch_project(project_data)
-            _log_project(ir)
-        print(f"  解析完成: {len(ir.sprites)} 个精灵")
-        if ir.warnings:
-            print("  [转换报告] 暂未支持的积木:")
-            for opcode, count in sorted(ir.warnings.items()):
-                print(f"    {opcode} x{count}")
-        if ir.runtime_options:
-            print(f"  TurboWarp高级选项: {ir.runtime_options}")
-
-        # 3. 生成Python代码
-        with LOG.stage('生成 Python'):
+            stage('generate', 'generation_failed', '无法生成 Python 源码', '生成 Python')
+            stem = os.path.splitext(os.path.basename(output_path))[0] if output_path else 'scratch'
             if split:
-                stem = (os.path.splitext(os.path.basename(output_path))[0]
-                        if output_path else 'scratch')
                 python_code, extra_files = generate_modules(ir, stem)
-                LOG.debug('模块: %s'
-                          % ', '.join(sorted(extra_files)))
             else:
-                python_code = generate_python(ir)
-        LOG.debug('生成代码: %d 行' % len(python_code.splitlines()))
+                python_code, extra_files = generate_python(ir), {}
 
-        # 4. 保存到文件
-        if output_path:
-            if project_dir:
-                os.makedirs(project_dir, exist_ok=True)
-            with LOG.stage('写入输出'):
-                if split:
-                    base_dir = os.path.dirname(os.path.abspath(output_path))
-                    for name, code in extra_files.items():
-                        with open(os.path.join(base_dir, name), 'w',
-                                  encoding='utf-8') as f:
-                            f.write(code)
-                with open(output_path, 'w', encoding='utf-8') as f:
-                    f.write(python_code)
-            print(f"  Python代码已保存: {output_path}")
-            if project_dir:
-                print(f"  项目文件夹: {project_dir}")
-            if split:
-                print(f"  模块化输出: 另生成 {len(extra_files)} 个模块文件（运行时 + 角色）")
-            # 提取造型/声音资源，供pygame运行时加载
-            with LOG.stage('导出素材'):
-                self._extract_assets(sb3_path, output_path)
-
-        total_lines = len(python_code.splitlines())
-        if split:
-            total_lines += sum(len(code.splitlines()) for code in extra_files.values())
-        print(f"[转换完成] Python代码共 {total_lines} 行")
-        if not split and total_lines > 3000:
-            print("  [提示] 代码较长，可使用 --split 生成模块化多文件，便于阅读和调试")
+            stage('syntax', 'invalid_generated_syntax', '生成源码未通过 Python 编译检查',
+                  '静态检查 Python')
+            report['checks']['syntax'] = 'failed'
+            with warnings.catch_warnings():
+                if not LOG.debug_enabled:
+                    warnings.simplefilter('ignore', SyntaxWarning)
+                    warnings.simplefilter('ignore', DeprecationWarning)
+                for index, code in enumerate((python_code, *extra_files.values())):
+                    compile(code, '<generated:%d>' % index, 'exec', dont_inherit=True)
+            report['checks']['syntax'] = 'passed'
+            if output_path:
+                stage('publish', 'publish_failed', '未完成产物发布', '写入输出')
+                output_path = os.path.abspath(output_path)
+                parent = os.path.dirname(output_path)
+                sources = {output_path: python_code}
+                used_names = {os.path.basename(output_path).casefold()}
+                for name, code in extra_files.items():
+                    if not self._safe_leaf(name) or name.casefold() in used_names:
+                        raise FileExistsError('模块输出名称冲突或无效')
+                    used_names.add(name.casefold())
+                    sources[os.path.join(parent, name)] = code
+                self._publish_conversion(output_path, project_dir, split, sources, assets)
+                report['published'] = True
+        except ScratchBudgetError:
+            report.update(code='budget_exceeded', message='项目超出转换预算')
+            raise
+        except FileExistsError:
+            if report['stage'] == 'publish':
+                report.update(code='output_conflict', message='输出路径已存在或名称冲突')
+            raise
+        self.last_status = 'partial' if (missing_assets or skipped) else 'success'
+        report.update(status=self.last_status, stage='complete',
+                      code=self.last_status,
+                      message='转换部分完成' if self.last_status == 'partial' else '转换完成')
         return python_code
+
+    @staticmethod
+    def _validate_ir_budget(project, max_depth, max_nodes):
+        stack = [(stmt, 1, 1) for sprite in project.sprites for stmt in sprite.statements]
+        count = 0
+        while stack:
+            obj, depth, generator_depth = stack.pop()
+            count += 1
+            # Extension collection still walks next links recursively in the generator.
+            if count > max_nodes or depth > min(max_depth, 80) or generator_depth > 400:
+                raise ScratchBudgetError('IR 超出预算')
+            fields = vars(obj) if isinstance(obj, (Expr, Statement)) else obj
+            if isinstance(fields, dict):
+                for key, value in fields.items():
+                    if isinstance(value, (Expr, Statement, dict, list, tuple)):
+                        if isinstance(obj, Statement) and key == 'next':
+                            stack.append((value, depth, generator_depth + 1))
+                        else:
+                            stack.append((value, depth + 1, generator_depth + 1))
+            elif isinstance(fields, (list, tuple)):
+                stack.extend((value, depth + 1, generator_depth + 1) for value in fields
+                             if isinstance(value, (Expr, Statement, dict, list, tuple)))
 
     @staticmethod
     def _bundle_paths(py_path: str):
@@ -377,6 +440,261 @@ class ScratchConverter:
             print(f"  往返转换完成: {output_py_path}")
 
         return restored_python
+
+    @staticmethod
+    def _validate_project_structure(data, max_blocks):
+        if not isinstance(data, dict) or not isinstance(data.get('targets'), list):
+            raise ValueError('项目结构无效: targets 必须为数组')
+        if len(data['targets']) > 10000:
+            raise ScratchBudgetError('角色数量超限')
+        for field, kind in (('monitors', list), ('extensions', list),
+                            ('meta', dict), ('extensionURLs', dict)):
+            if not isinstance(data.get(field, kind()), kind):
+                raise ValueError('无效项目字段: ' + field)
+        if any(not isinstance(item, str) for item in data.get('extensions', [])):
+            raise ValueError('无效扩展声明')
+        if any(not isinstance(item, dict) for item in data.get('monitors', [])):
+            raise ValueError('无效监视器')
+        block_count = 0
+        for target in data['targets']:
+            if (not isinstance(target, dict) or not isinstance(target.get('name', ''), str)
+                    or not isinstance(target.get('isStage', False), bool)):
+                raise ValueError('无效角色')
+            for field, kind in (('blocks', dict), ('variables', dict), ('lists', dict),
+                                ('broadcasts', dict), ('comments', dict),
+                                ('costumes', list), ('sounds', list)):
+                value = target.get(field, kind())
+                if not isinstance(value, kind):
+                    raise ValueError('无效角色字段: ' + field)
+                if len(value) > 100000:
+                    raise ScratchBudgetError('角色字段条目数量超限')
+            for field in ('variables', 'lists'):
+                for value in target.get(field, {}).values():
+                    if (not isinstance(value, list) or len(value) < 2
+                            or not isinstance(value[0], str)
+                            or (field == 'lists' and not isinstance(value[1], list))):
+                        raise ValueError('无效变量或列表')
+            for comment in target.get('comments', {}).values():
+                if not isinstance(comment, dict) or not isinstance(comment.get('text', ''), str):
+                    raise ValueError('无效注释')
+            blocks = target.get('blocks', {})
+            block_count += len(blocks)
+            if block_count > max_blocks:
+                raise ScratchBudgetError('项目积木总数超出预算')
+            for block in blocks.values():
+                if (isinstance(block, list) and len(block) in (3, 5)
+                        and type(block[0]) is int and block[0] in (12, 13)
+                        and isinstance(block[1], str) and isinstance(block[2], str)):
+                    continue  # Scratch 的游离变量和列表积木使用紧凑数组。
+                if (not isinstance(block, dict) or not isinstance(block.get('opcode'), str)
+                        or not block['opcode']):
+                    raise ValueError('无效积木')
+                for field in ('inputs', 'fields', 'mutation'):
+                    if not isinstance(block.get(field, {}), dict):
+                        raise ValueError('无效积木字段: ' + field)
+                for slot in block.get('inputs', {}).values():
+                    # 保留简化字面量、缺省槽值和旧的两项 [3, blockId] 格式。
+                    if (not isinstance(slot, list) or len(slot) > 3
+                            or (slot and (type(slot[0]) is not int or slot[0] not in (1, 2, 3)))
+                            or any(isinstance(item, dict) for item in slot[1:])):
+                        raise ValueError('无效积木输入槽')
+                for value in block.get('fields', {}).values():
+                    if not isinstance(value, list) or any(isinstance(item, (dict, list)) for item in value):
+                        raise ValueError('无效积木字段值')
+                mutation = block.get('mutation', {})
+                if 'proccode' in mutation and not isinstance(mutation['proccode'], str):
+                    raise ValueError('无效自制积木签名')
+                for field in ('next', 'parent'):
+                    if block.get(field) is not None and not isinstance(block[field], str):
+                        raise ValueError('无效积木引用')
+                for field in ('shadow', 'topLevel'):
+                    if field in block and type(block[field]) is not bool:
+                        raise ValueError('无效积木标志')
+                for field in ('x', 'y'):
+                    value = block.get(field)
+                    if (value is not None and type(value) not in (int, float)
+                            or isinstance(value, float) and not math.isfinite(value)):
+                        raise ValueError('无效积木坐标')
+
+    @staticmethod
+    def _safe_leaf(name):
+        if (not isinstance(name, str) or not name or name in ('.', '..')
+                or name.endswith((' ', '.')) or any(
+                    char in '/\\:<>"|?*' or ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF
+                    for char in name)):
+            return False
+        device = name.split('.', 1)[0].rstrip().upper()
+        return device not in {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'} and not (
+            len(device) == 4 and device[:3] in ('COM', 'LPT')
+            and device[3] in '0123456789¹²³')
+
+    @staticmethod
+    def _asset_references(data):
+        names = {}
+        for target in data.get('targets', []):
+            for field in ('costumes', 'sounds'):
+                for item in target.get(field, []):
+                    if not isinstance(item, dict) or any(
+                            not isinstance(item.get(key, ''), str)
+                            for key in ('md5ext', 'assetId', 'dataFormat')):
+                        raise ValueError('无效素材引用')
+                    name = item.get('md5ext')
+                    if not name and item.get('assetId') and item.get('dataFormat'):
+                        name = item['assetId'] + '.' + item['dataFormat']
+                    if name:
+                        if not ScratchConverter._safe_leaf(name) or name.casefold() == 'project.json':
+                            raise ValueError('无效素材名称')
+                        if names.setdefault(name.casefold(), name) != name:
+                            raise ValueError('素材名称冲突')
+        return set(names.values())
+
+    def _read_conversion_input(self, path, compatibility, max_entries,
+                               max_asset_bytes, max_total_bytes,
+                               max_json_depth, max_json_nodes, max_blocks):
+        def decode(payload):
+            data = load_bounded_json(payload.decode('utf-8'), max_json_depth, max_json_nodes)
+            self._validate_project_structure(data, max_blocks)
+            return data
+
+        def read_bounded(handle, limit):
+            payload = bytearray()
+            while True:
+                chunk = handle.read(min(65536, limit - len(payload) + 1))
+                if not chunk:
+                    return payload
+                payload.extend(chunk)
+                if len(payload) > limit:
+                    raise ScratchBudgetError('输入超出字节预算')
+
+        if path.lower().endswith('.json'):
+            with open(path, 'rb') as handle:
+                data = decode(read_bounded(handle, min(max_asset_bytes, max_total_bytes)))
+            return data, {}, sorted(self._asset_references(data))
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            if len(infos) > max_entries:
+                raise ScratchBudgetError('归档条目数超出预算')
+            if len({item.filename for item in infos}) != len(infos):
+                raise ValueError('归档包含重复条目')
+            project_infos = [item for item in infos if item.filename == 'project.json']
+            if not project_infos and compatibility:
+                project_infos = [item for item in infos
+                                 if item.filename.endswith('.json')]
+            if len(project_infos) != 1:
+                raise ValueError('必须包含唯一根级 project.json')
+            files = {info.filename: info for info in infos if not info.is_dir()}
+            if any(info.file_size > max_asset_bytes for info in files.values()):
+                raise ScratchBudgetError('归档单项超出读取预算')
+            if sum(info.file_size for info in files.values()) > max_total_bytes:
+                raise ScratchBudgetError('归档累计读取预算超限')
+            remaining = max_total_bytes
+
+            def read_entry(info):
+                nonlocal remaining
+                with archive.open(info) as handle:
+                    payload = read_bounded(handle, min(info.file_size, remaining, max_asset_bytes))
+                if len(payload) != info.file_size:
+                    raise ValueError('归档读取大小与声明不符')
+                remaining -= len(payload)
+                return payload
+
+            manifest = project_infos[0]
+            data = decode(read_entry(manifest))
+            refs = self._asset_references(data)
+            assets = {}
+            for name, info in files.items():
+                if info is manifest:
+                    continue
+                payload = read_entry(info)
+                if name in refs:
+                    assets[name] = payload
+            return data, assets, sorted(refs - assets.keys())
+
+    @staticmethod
+    def _publish_conversion(output_path, project_dir, split, sources, assets):
+        import shutil
+        root = (os.path.dirname(os.path.abspath(project_dir)) if project_dir
+                else os.path.dirname(os.path.abspath(output_path)))
+        target = os.path.abspath(project_dir) if project_dir else root
+        entries = {}
+        entry_names = {'assets'} if assets else set()
+        for filename, code in sources.items():
+            parent, name = os.path.split(os.path.abspath(filename))
+            if (os.path.normcase(parent) != os.path.normcase(target)
+                    or not ScratchConverter._safe_leaf(name)
+                    or name.casefold() in entry_names):
+                raise FileExistsError('输出文件名称冲突或无效')
+            entry_names.add(name.casefold())
+            entries[name] = code
+        if project_dir and os.path.lexists(target):
+            raise FileExistsError('输出路径已存在')
+        os.makedirs(root, exist_ok=True)
+        names = list(entries) + (['assets'] if assets else [])
+        if not project_dir and any(os.path.lexists(os.path.join(root, name)) for name in names):
+            raise FileExistsError('输出文件冲突')
+
+        stage = tempfile.mkdtemp(prefix='.scratch-convert-', dir=root)
+        try:
+            for name, code in entries.items():
+                with open(os.path.join(stage, name), 'x', encoding='utf-8') as handle:
+                    handle.write(code)
+            if assets:
+                asset_dir = os.path.join(stage, 'assets')
+                os.mkdir(asset_dir)
+                for name, content in assets.items():
+                    with open(os.path.join(asset_dir, name), 'xb') as handle:
+                        handle.write(content)
+            if project_dir and os.name == 'nt':
+                os.rename(stage, target)  # Windows rename never replaces an existing target.
+                return
+
+            # Reserve directories and install files without overwriting any destination.
+            # Publish the entry script last, after dependencies and assets are in place.
+            journal = []
+
+            def mkdir(path):
+                os.mkdir(path)
+                journal.append((os.rmdir, path, os.lstat(path)))
+
+            def install(relative):
+                source = os.path.join(stage, relative)
+                final = os.path.join(target, relative)
+                identity = os.lstat(source)
+                try:
+                    os.link(source, final)
+                except FileExistsError:
+                    raise
+                except OSError as error:
+                    # Some Windows filesystems report a generic error for an existing link target.
+                    if os.path.lexists(final):
+                        raise FileExistsError('输出文件冲突') from error
+                    raise
+                journal.append((os.unlink, final, identity))
+
+            try:
+                if project_dir:
+                    mkdir(target)
+                if assets:
+                    mkdir(os.path.join(target, 'assets'))
+                    for name in sorted(assets):
+                        install(os.path.join('assets', name))
+                entry_point = os.path.basename(output_path)
+                for name in entries:
+                    if name != entry_point:
+                        install(name)
+                install(entry_point)
+            except BaseException:
+                for undo, path, identity in reversed(journal):
+                    try:
+                        # Never remove a known replacement; rmdir also preserves nonempty dirs.
+                        if identity.st_ino and os.path.samestat(identity, os.lstat(path)):
+                            undo(path)
+                    except OSError:
+                        # A missing path or failed cleanup must not stop other undo steps.
+                        continue
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
 
     def _extract_assets(self, sb3_path: str, py_path: str):
         """把.sb3里的造型/声音资源解压到Python脚本旁的assets目录"""

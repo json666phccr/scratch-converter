@@ -26,14 +26,24 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                  assets_dir=None, interpolation=False, turbo=False,
                  fencing=True, infinite_clones=False, misc_limits=True,
                  hq_pen=False, stage_size=None, warp_timer=0.5,
-                 disable_compiler=False, maximize=True):
+                 disable_compiler=False, maximize=True, capabilities=None,
+                 project_assets_only=False):
         if pygame is None:
             raise RuntimeError("运行生成的脚本需要pygame: pip install pygame")
         self.headless = headless
+        self.capabilities = dict(capabilities or {})
         self.maximize = maximize
         self.fps = fps or self.FPS
         self.trace = trace
-        self.assets_dir = assets_dir or ASSETS_DIR
+        self.project_assets_only = project_assets_only
+        self._project_asset_names = (frozenset(PROJECT_ASSET_NAMES)
+                                     if project_assets_only else frozenset())
+        self._added_asset_names = set()
+        if project_assets_only:
+            self.assets_dir = (os.path.realpath(assets_dir) if assets_dir else
+                               os.path.join(os.path.realpath(ASSETS_DIR), 'assets'))
+        else:
+            self.assets_dir = assets_dir or ASSETS_DIR
         self.interpolation = interpolation
         self.turbo = turbo
         self.fencing = fencing
@@ -126,7 +136,8 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         self._mic_stream = None
         # Scratch 的“用户名”默认是 player，可设置环境变量 SCRATCH_USERNAME 覆盖
         self.username = os.environ.get('SCRATCH_USERNAME') or 'player'
-        self._init_microphone()
+        if self.capabilities.get('microphone', False):
+            self._init_microphone()
         # pygame 2 起文本输入走 TEXTINPUT（支持中文输入法），不再用 KEYDOWN.unicode
         self._has_text_input = hasattr(pygame, 'TEXTINPUT')
         self.answer = ''
@@ -155,11 +166,12 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         self.fullscreen = False
         self.user_window_title = ''
         self._windowed_size = None
-        try:
-            pygame.scrap.init()
-            self._scrap_ready = True
-        except Exception:
-            self._scrap_ready = False
+        if self.capabilities.get('clipboard', False):
+            try:
+                pygame.scrap.init()
+                self._scrap_ready = True
+            except Exception:
+                pass
         font_path = None
         for filename in ("msyh.ttc", "simhei.ttf", "arial.ttf"):
             candidate = os.path.join(
@@ -248,7 +260,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         """读取系统剪贴板，失败时退回内存文本"""
         text = ''
         try:
-            if getattr(self, '_scrap_ready', False):
+            if self.capabilities.get('clipboard', False) and self._scrap_ready:
                 data = pygame.scrap.get(pygame.SCRAP_TEXT)
                 if data:
                     text = data.decode('utf-8', 'replace').rstrip('\x00')
@@ -1373,7 +1385,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
 
     def _init_microphone(self):
         """可选麦克风：安装 sounddevice + numpy 后“响度”才有真实数值"""
-        if self.headless:
+        if self.headless or not self.capabilities.get('microphone', False):
             return
         try:
             import sounddevice
@@ -1858,7 +1870,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         self._costume_scale_caps[name] = cap
         return cap
 
-    def get_sprite_image(self, name):
+    def get_sprite_image(self, name, budget=None):
         if not name:
             return None
         is_svg = self._costume_kind.get(name)
@@ -1876,7 +1888,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         key = (name, scale)
         image = self.costume_cache_scales.get(key)
         if image is None:
-            image = self._load_image(name, scale)
+            image = self._load_image(name, scale, budget)
+            if image is None and budget is not None:
+                # A skipped preload must not suppress the later on-demand read.
+                return None
             if image is not None:
                 self.costume_cache_scales[key] = image
                 if len(self.costume_cache_scales) > 64:
@@ -1905,14 +1920,7 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
 
     def asset_bytes(self, filename):
         """读取素材原始字节（供 Looks+ 的造型内容积木使用）"""
-        path = self._asset_path(filename)
-        if not path or not os.path.exists(path):
-            return None
-        try:
-            with open(path, 'rb') as handle:
-                return handle.read()
-        except OSError:
-            return None
+        return _asset_read(self._asset_path(filename))
 
     def _sprite_rect(self, sprite):
         rect = getattr(sprite, "_screen_rect", None)
@@ -2013,7 +2021,9 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         sound = self.sound_cache.get(path)
         if sound is None:
             try:
-                sound = pygame.mixer.Sound(path)
+                data = _asset_read(path)
+                sound = (pygame.mixer.Sound(file=io.BytesIO(data))
+                         if _audio_allowed(data, pygame.mixer.get_init()) else False)
             except Exception:
                 sound = False
             self.sound_cache[path] = sound
@@ -2052,14 +2062,21 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
 
     def _resample_sound(self, sound, rate):
         """按播放速率重采样；有 numpy 时用向量化插值，否则用纯 Python"""
-        if rate <= 0:
+        mixer = pygame.mixer.get_init()
+        if rate <= 0 or not mixer:
+            return None
+        frequency, bits, channels = mixer
+        frames = math.ceil(sound.get_length() * frequency)
+        output = math.ceil(frames / rate)
+        if (output > frequency * _AUDIO_MAX_SECONDS
+                or output * channels * (abs(bits) // 8) > _AUDIO_MAX_PCM
+                or frames * channels * 8 + output * (40 + 32 * channels)
+                > 2 * _AUDIO_MAX_PCM):
             return None
         try:
             import numpy
         except Exception:
             numpy = None
-        mixer = pygame.mixer.get_init()
-        channels = mixer[2] if mixer else 2
         if numpy is not None:
             from pygame import sndarray
             samples = sndarray.array(sound)
@@ -2110,6 +2127,8 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
 
     def speak(self, text, sprite=None):
         """朗读文本并等待结束（text2speech 扩展）"""
+        if not self.capabilities.get('subprocess', False):
+            return
         text = _sc_str(text)
         if not text.strip():
             return
@@ -2123,6 +2142,8 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                 sprite._turn_acquire()
 
     def _speak_blocking(self, text):
+        if not self.capabilities.get('subprocess', False):
+            return
         engine = self._tts_engine
         if engine is None and not self._tts_failed:
             try:
@@ -2179,19 +2200,22 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
 
     def _speak_windows(self, text):
         """没有 pyttsx3 时用 Windows 自带的 System.Speech 朗读"""
+        if not self.capabilities.get('subprocess', False):
+            return False
         rate = {'alto': 0, 'tenor': 1, 'squeak': 3, 'giant': -2}.get(self.tts_voice, 0)
-        escaped = text.replace("'", "''")
         script = (
             "Add-Type -AssemblyName System.Speech;"
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
             f"$s.Rate = {rate};"
-            f"$s.Speak('{escaped}')")
+            "$s.Speak([Text.Encoding]::UTF8.GetString("
+            "[Convert]::FromBase64String([Console]::In.ReadToEnd())))")
         try:
             import subprocess
             subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                input=base64.b64encode(text.encode('utf-8')),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=0x08000000)
+                creationflags=0x08000000, check=True)
             return True
         except Exception:
             return False
@@ -2244,6 +2268,9 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                 add(costume.get('md5ext') or costume.get('name'))
         pending = [name for name in names
                    if name not in self._preloaded_names]
+        budget = [4 * _ASSET_INPUT_LIMIT, 4 * _IMAGE_MAX_PIXELS] if self.project_assets_only else None
+        if budget is not None:
+            pending = pending[:128]
         total = len(pending)
         if not total:
             return
@@ -2253,8 +2280,11 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             while index < total and time.time() - started < 0.012:
                 name = pending[index]
                 index += 1
-                self.get_sprite_image(name)
-                self._preloaded_names.add(name)
+                if budget is None:
+                    self.get_sprite_image(name)
+                    self._preloaded_names.add(name)
+                elif self.get_sprite_image(name, budget) is not None:
+                    self._preloaded_names.add(name)
             if self.headless:
                 continue
             self._draw_loading(index, total)
@@ -2353,47 +2383,57 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         except Exception:
             pass
 
-    def _asset_path(self, filename):
-        """素材优先从脚本同目录读取，其次兼容旧的assets子目录"""
-        if not filename:
+    def _project_asset_path(self, filename):
+        """Resolve a direct child of the chosen asset directory without following links."""
+        import stat
+        if not _asset_basename_allowed(filename):
             return None
-        if self._asset_path_root != self.assets_dir:
-            self._asset_path_cache.clear()
-            self._asset_path_root = self.assets_dir
-        if filename in self._asset_path_cache:
-            return self._asset_path_cache[filename]
-        name = os.path.basename(filename)
-        result = None
-        for folder in (self.assets_dir, os.path.join(self.assets_dir, 'assets')):
-            path = os.path.join(folder, name)
-            if os.path.exists(path):
-                result = path
-                break
-        self._asset_path_cache[filename] = result
-        return result
+        root = self.assets_dir
+        path = os.path.join(root, filename)
+        for entry in (root, path):
+            try:
+                info = os.lstat(entry)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            kind = stat.S_ISDIR if entry == root else stat.S_ISREG
+            if (not kind(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or (entry == path and info.st_nlink != 1)):
+                return None
+        return path
 
-    def _load_image(self, filename, scale=1.0):
-        path = self._asset_path(filename)
-        if not path:
+    def _asset_path(self, filename):
+        if not _asset_basename_allowed(filename):
             return None
-        if path.lower().endswith(".svg"):
-            # 内置渲染器已支持渐变/透明度，且不会像 cairosvg 那样在首次使用时
-            # 触发数秒的导入开销；需要更高保真度时可设置 SCRATCH_SVG_CAIROSVG=1
-            if self.use_cairosvg:
-                try:
-                    import cairosvg
-                    data = cairosvg.svg2png(url=path, scale=max(1.0, scale))
-                    image = pygame.image.load(io.BytesIO(data))
-                    try:
-                        return image.convert_alpha()
-                    except Exception:
-                        return image
-                except Exception:
-                    pass
-            return self._render_svg(path, scale)
-        try:
-            image = pygame.image.load(path)
-        except Exception:
+        if self.project_assets_only:
+            if (filename not in self._project_asset_names
+                    and filename not in self._added_asset_names):
+                return None
+            path = self._project_asset_path(filename)
+            return path if path and os.path.isfile(path) else None
+        # 可信的直接调用兼容脚本同目录与 assets 子目录。
+        root = os.path.realpath(self.assets_dir)
+        for folder in (root, os.path.join(root, 'assets')):
+            path = os.path.realpath(os.path.join(folder, filename))
+            try:
+                if (os.path.commonpath((root, path)) == root
+                        and os.path.isfile(path)):
+                    return path
+            except (ValueError, OSError):
+                continue
+        return None
+
+    def _load_image(self, filename, scale=1.0, budget=None):
+        data = _asset_read(self._asset_path(filename), budget)
+        if data is None:
+            return None
+        if filename.lower().endswith('.svg'):
+            return self._render_svg_data(data, scale, self.use_cairosvg, budget)
+        image = _load_bounded_raster(data, budget)
+        if image is None:
             return None
         try:
             return image.convert_alpha()
@@ -2767,10 +2807,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                        special_flags=pygame.BLEND_RGBA_MULT)
         surface.blit(paint, (bbox.x, bbox.y))
 
-    def _svg_draw_record(self, surface, record, gradients):
+    def _svg_draw_record(self, surface, record, gradients, bitmap_budget):
         tag, attrs, style, matrix, inner = record
         if tag == 'image':
-            self._svg_draw_image(surface, attrs, style, matrix)
+            self._svg_draw_image(surface, attrs, style, matrix, bitmap_budget)
             return
         if tag == 'text':
             self._svg_draw_text(surface, attrs, style, matrix, inner,
@@ -2800,7 +2840,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
                 self._svg_paint(surface, kind, points, color,
                                 max(1, int(round(width))))
 
-    def _svg_draw_image(self, surface, attrs, style, matrix):
+    def _svg_draw_image(self, surface, attrs, style, matrix, bitmap_budget):
+        if bitmap_budget[2] <= 0 or bitmap_budget[1] <= 0:
+            return
+        bitmap_budget[2] -= 1
         href = attrs.get('__href') if isinstance(attrs, dict) else None
         if not href:
             href = _svg_get(attrs, 'xlink:href') or _svg_get(attrs, 'href')
@@ -2812,8 +2855,13 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             if image is None:
                 import base64
                 raw = base64.b64decode(href.split('base64,', 1)[1])
-                image = pygame.image.load(io.BytesIO(raw))
-                if len(self._svg_bitmap_cache) >= 12:
+                image = _load_bounded_raster(raw, bitmap_budget)
+                if image is None:
+                    return
+                cached_pixels = sum(bitmap.get_width() * bitmap.get_height()
+                                    for bitmap in self._svg_bitmap_cache.values())
+                if (len(self._svg_bitmap_cache) >= 12 or cached_pixels
+                        + image.get_width() * image.get_height() > 2 * _IMAGE_MAX_PIXELS):
                     self._svg_bitmap_cache.clear()
                 self._svg_bitmap_cache[key] = image
         except Exception:
@@ -2824,12 +2872,18 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             width, height = float(image.get_width()), float(image.get_height())
         scale = math.hypot(matrix[0], matrix[1]) or 1.0
         angle = -math.degrees(math.atan2(matrix[1], matrix[0]))
+        w, h = image.get_width() * scale, image.get_height() * scale
+        if not _image_size_allowed(w, h):
+            return
+        size = (max(1, round(w)), max(1, round(h)))
         if abs(angle) < 1e-6:
-            # 纯缩放（绝大多数内嵌位图）用 smoothscale，比 rotozoom 快很多
-            drawn = pygame.transform.smoothscale(
-                image, (max(1, int(round(image.get_width() * scale))),
-                        max(1, int(round(image.get_height() * scale)))))
+            if not _reserve_image(size, bitmap_budget):
+                return
+            drawn = pygame.transform.smoothscale(image, size)
         else:
+            side = math.ceil(w + h) + 2
+            if not _reserve_image((side, side), bitmap_budget):
+                return
             drawn = pygame.transform.rotozoom(image, angle, scale)
         offset_x = _sc_num(_svg_get(attrs, 'x', '0'))
         offset_y = _sc_num(_svg_get(attrs, 'y', '0'))
@@ -2849,12 +2903,14 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
             return
         size = _sc_num(style['font_size']) or 16
         scale = abs(matrix[0]) or 1.0
+        if not 0 < size * scale <= 512:
+            return
         font_size = max(1, int(round(size * scale)))
         font = self._font(font_size)
         contents = re.findall(r'<tspan[^>]*>(.*?)</tspan>', inner, re.S)
         label = contents[0] if contents else inner
         label = re.sub(r'<[^>]+>', '', label).strip()
-        if not label:
+        if not label or len(label) > 4096 or not _image_size_allowed(*font.size(label)):
             return
         rendered = font.render(label, True, fill[:3])
         alpha = int(round(fill[3] * style['fill_opacity'] * style['opacity']))
@@ -2874,27 +2930,47 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         image_scale > 1 时按更高分辨率栅格化，窗口放大后仍然清晰。
         单次扫描标签并按 <g> 样式栈求值，避免逐元素重复解析整段 XML。
         """
-        try:
-            with open(path, encoding='utf-8', errors='ignore') as handle:
-                text = handle.read()
-        except OSError:
+        return self._render_svg_data(_asset_read(path), image_scale)
+
+    def _render_svg_data(self, data, image_scale=1.0, prefer_cairo=False,
+                         budget=None):
+        info = _svg_preflight(data, image_scale)
+        if info is None:
             return None
-        root = text.split('>', 1)[0]
-        width = _sc_num(_svg_attr(root, 'width', '0') or 0)
-        height = _sc_num(_svg_attr(root, 'height', '0') or 0)
-        view = _svg_attr(root, 'viewBox')
-        if view:
-            parts = [item for item in re.split(r'[ ,]+', view.strip()) if item]
-            if len(parts) == 4:
-                if not width:
-                    width = _sc_num(parts[2])
-                if not height:
-                    height = _sc_num(parts[3])
-        width = max(1, int(round(width or 100)))
-        height = max(1, int(round(height or 100)))
-        texture_scale = max(1.0, float(image_scale))
-        texture_width = max(1, int(round(width * texture_scale)))
-        texture_height = max(1, int(round(height * texture_scale)))
+        text, texture_scale, dimensions, simple = info
+        if not _reserve_image(dimensions, budget):
+            return None
+        if budget is not None and not simple:
+            # Reserve the full embedded-image allowance so preload never caches
+            # an SVG rendered with a smaller allowance than on-demand rendering.
+            embedded_pixels = 2 * _IMAGE_MAX_PIXELS
+            if budget[1] < embedded_pixels:
+                return None
+            budget[1] -= embedded_pixels
+        if prefer_cairo and simple:
+            try:
+                from cairosvg.surface import PNGSurface
+
+                def deny_fetch(url, resource_type):
+                    raise ValueError('SVG external resources are disabled')
+
+                png = PNGSurface.convert(bytestring=data, unsafe=False,
+                                         url_fetcher=deny_fetch,
+                                         output_width=dimensions[0],
+                                         output_height=dimensions[1])
+                image = _load_bounded_raster(png)
+                if image is not None:
+                    return image.convert_alpha()
+            except Exception:
+                pass
+        try:
+            return self._render_svg_text(text, texture_scale, dimensions)
+        except (ValueError, OverflowError, pygame.error):
+            return None
+
+    def _render_svg_text(self, text, texture_scale, dimensions):
+        bitmap_budget = [0, 2 * _IMAGE_MAX_PIXELS, 32]
+        texture_width, texture_height = dimensions
         surface = pygame.Surface((texture_width, texture_height),
                                  pygame.SRCALPHA)
         scale_matrix = (texture_scale, 0.0, 0.0, texture_scale, 0.0, 0.0)
@@ -2977,10 +3053,10 @@ RUNTIME_CLASS = r'''class ScratchRuntime:
         # 先画形状/位图，再画文本（与 Scratch SVG 的常见层级一致）
         for record in records:
             if record[0] != 'text':
-                self._svg_draw_record(surface, record, gradients)
+                self._svg_draw_record(surface, record, gradients, bitmap_budget)
         for record in records:
             if record[0] == 'text':
-                self._svg_draw_record(surface, record, gradients)
+                self._svg_draw_record(surface, record, gradients, bitmap_budget)
         try:
             return surface.convert_alpha()
         except Exception:

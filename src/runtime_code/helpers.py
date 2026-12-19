@@ -4,6 +4,310 @@
 HELPERS = r'''
 _SCRATCH_LIST_LIMIT = 200000
 _RUNTIME_VERSION = '0.15.0'
+_ASSET_INPUT_LIMIT = 16 * 1024 * 1024
+
+
+def _host_file_allowed(runtime, action):
+    grants = getattr(runtime, 'capabilities', {})
+    return grants.get('host_file_' + action, grants.get('host_files', False))
+
+
+def _bounded_url_data(url, allow_network, limit=_ASSET_INPUT_LIMIT):
+    """Return (payload, MIME); only HTTP(S) can use the network grant."""
+    from urllib.parse import unquote_to_bytes, urlsplit
+    text = _sc_str(url)
+    try:
+        if text.lower().startswith('data:'):
+            if len(text) > 3 * limit + 1024:
+                return None, ''
+            header, separator, payload = text[5:].partition(',')
+            if not separator:
+                return None, ''
+            if header.lower().endswith(';base64'):
+                data = base64.b64decode(payload)
+            else:
+                data = unquote_to_bytes(payload)
+            mime = header.split(';', 1)[0]
+        elif allow_network and urlsplit(text).scheme in ('http', 'https'):
+            from urllib.request import HTTPRedirectHandler, build_opener
+
+            class HttpOnlyRedirect(HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    if urlsplit(newurl).scheme not in ('http', 'https'):
+                        return None
+                    return super().redirect_request(req, fp, code, msg,
+                                                    headers, newurl)
+
+            with build_opener(HttpOnlyRedirect()).open(text, timeout=20) as response:
+                data = response.read(limit + 1)
+                mime = response.headers.get('Content-Type', '').split(';', 1)[0]
+        else:
+            return None, ''
+        return (data, mime.strip().lower()) if len(data) <= limit else (None, '')
+    except Exception:
+        return None, ''
+
+
+_IMAGE_MAX_SIDE = 4096
+_IMAGE_MAX_PIXELS = 8 * 1024 * 1024
+_AUDIO_MAX_SECONDS = 120
+_AUDIO_MAX_PCM = 32 * 1024 * 1024
+
+
+def _asset_basename_allowed(name):
+    return (isinstance(name, str) and bool(name) and not name.endswith(('.', ' '))
+            and not any(char in name for char in '/\\:<>"|?*')
+            and not any(ord(char) < 32 for char in name)
+            and not re.fullmatch(r'(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])',
+                                 name.split('.', 1)[0].rstrip())
+            and not getattr(os.path, 'isreserved', lambda value: False)(name))
+
+
+def _asset_read(path, budget=None):
+    if not path:
+        return None
+    limit = _ASSET_INPUT_LIMIT
+    try:
+        if budget is not None:
+            size = os.path.getsize(path)
+            if size > min(limit, budget[0]):
+                return None
+            limit = min(limit, budget[0] - 1)
+            if limit < 0:
+                return None
+        with open(path, 'rb') as handle:
+            data = handle.read(limit + 1)
+        if budget is not None:
+            budget[0] -= len(data)
+        return data if len(data) <= limit else None
+    except OSError:
+        return None
+
+
+def _image_size_allowed(width, height):
+    return (0 < width <= _IMAGE_MAX_SIDE and 0 < height <= _IMAGE_MAX_SIDE
+            and width * height <= _IMAGE_MAX_PIXELS)
+
+
+def _reserve_image(size, budget):
+    if not _image_size_allowed(*size):
+        return False
+    pixels = size[0] * size[1]
+    if budget is not None:
+        if pixels > budget[1]:
+            return False
+        budget[1] -= pixels
+    return True
+
+
+def _webp_size(data):
+    # Pillow can enter the native WebP decoder during Image.open().
+    if len(data) < 25 or int.from_bytes(data[4:8], 'little') + 8 != len(data):
+        return None
+    pos, canvas, size = 12, None, None
+    while pos + 8 <= len(data):
+        tag = data[pos:pos + 4]
+        length = int.from_bytes(data[pos + 4:pos + 8], 'little')
+        start = pos + 8
+        pos = start + length + (length & 1)
+        if pos > len(data) or tag in (b'ANIM', b'ANMF'):
+            return None
+        if tag == b'VP8X':
+            if start != 20 or length != 10 or data[start] & 2:
+                return None
+            canvas = tuple(1 + int.from_bytes(data[i:i + 3], 'little')
+                           for i in (start + 4, start + 7))
+        if tag in (b'VP8 ', b'VP8L'):
+            if size is not None:
+                return None
+            if tag == b'VP8 ' and length >= 10 and data[start + 3:start + 6] == b'\x9d\x01\x2a':
+                size = tuple(int.from_bytes(data[i:i + 2], 'little') & 0x3fff
+                             for i in (start + 6, start + 8))
+            elif tag == b'VP8L' and length >= 5 and data[start] == 0x2f:
+                header = int.from_bytes(data[start + 1:start + 5], 'little')
+                size = (1 + (header & 0x3fff), 1 + ((header >> 14) & 0x3fff))
+            else:
+                return None
+    return size if pos == len(data) and (canvas is None or canvas == size) else None
+
+
+def _load_bounded_raster(data, budget=None):
+    if not data or len(data) > _ASSET_INPUT_LIMIT:
+        return None
+    try:
+        if data.startswith(b'\x89PNG\r\n\x1a\n'):
+            if data[8:16] != b'\x00\x00\x00\x0dIHDR' or len(data) < 33:
+                return None
+            size = tuple(int.from_bytes(data[i:i + 4], 'big') for i in (16, 20))
+            if _reserve_image(size, budget):
+                return pygame.image.load(io.BytesIO(data), 'image.png')
+            return None
+        webp = data.startswith(b'RIFF') and data[8:12] == b'WEBP'
+        if webp:
+            size = _webp_size(data)
+            if size is None or not _reserve_image(size, budget):
+                return None
+        from PIL import Image
+        with Image.open(io.BytesIO(data), formats=('WEBP',) if webp else
+                        ('JPEG', 'BMP', 'GIF')) as image:
+            if (image.size == size if webp else _reserve_image(image.size, budget)):
+                rgba = image.convert('RGBA')
+                return pygame.image.fromstring(rgba.tobytes(), rgba.size, 'RGBA')
+    except Exception:
+        pass
+    return None
+
+
+def _svg_preflight(data, scale):
+    if not data or len(data) > _ASSET_INPUT_LIMIT:
+        return None
+    from xml.etree import ElementTree
+    try:
+        text = data.decode('utf-8-sig')
+        if re.search(r'<!\s*(?:DOCTYPE|ENTITY)\b', text, re.I):
+            return None
+        root = ElementTree.fromstring(text)
+        if root.tag not in ('svg', '{http://www.w3.org/2000/svg}svg'):
+            return None
+        simple = True
+        allowed_tags = {'svg', 'g', 'defs', 'title', 'desc', 'metadata', 'rect',
+                        'circle', 'ellipse', 'line', 'polygon', 'polyline', 'path',
+                        'linearGradient', 'radialGradient', 'stop', 'text', 'tspan'}
+        pending = [(root, 1)]
+        nodes = 0
+        while pending:
+            node, depth = pending.pop()
+            nodes += 1
+            if depth > 64 or nodes > 20000:
+                return None
+            tag = node.tag.rsplit('}', 1)[-1]
+            if (tag not in allowed_tags or (tag == 'svg' and depth != 1)
+                    or any(k.rsplit('}', 1)[-1] in ('href', 'src', 'style')
+                           or 'url(' in v.lower() for k, v in node.attrib.items())
+                    or tag in ('text', 'tspan')):
+                simple = False
+            pending.extend((child, depth + 1) for child in node)
+        view = re.split(r'[ ,\t\r\n]+', root.get('viewBox', '').strip())
+
+        def length(name, index):
+            value = root.get(name, '').strip()
+            if value.endswith('px'):
+                value = value[:-2]
+            if not value or value.endswith('%'):
+                value = view[index] if len(view) == 4 else '100'
+            return float(value)
+
+        scale = float(scale)
+        width, height = length('width', 2), length('height', 3)
+        if not 0 < scale <= 4 or not _image_size_allowed(width, height):
+            return None
+        scale = max(1.0, scale)
+        dimensions = (max(1, round(width * scale)), max(1, round(height * scale)))
+        if _image_size_allowed(*dimensions):
+            return text, scale, dimensions, simple
+    except (ValueError, ElementTree.ParseError, OverflowError):
+        pass
+    return None
+
+
+def _wav_audio_size(data):
+    import struct
+    if (data[8:12] != b'WAVE' or len(data) < 12
+            or int.from_bytes(data[4:8], 'little') + 8 != len(data)):
+        return None
+    pos, fmt, payload_size = 12, None, None
+    while pos + 8 <= len(data):
+        tag, size = struct.unpack_from('<4sI', data, pos)
+        start = pos + 8
+        pos = start + size + (size & 1)
+        if pos > len(data):
+            return None
+        if tag == b'fmt ':
+            if fmt is not None or size < 16:
+                return None
+            fmt = memoryview(data)[start:start + size]
+        elif tag == b'data':
+            if payload_size is not None:
+                return None
+            payload_size = size
+    if pos != len(data) or fmt is None or not payload_size:
+        return None
+    codec, channels, rate, _, align, bits = struct.unpack_from('<HHIIHH', fmt)
+    if not (1 <= channels <= 2 and 1 <= rate <= 192000 and align):
+        return None
+    if codec in (1, 3):  # PCM or IEEE float
+        if bits not in ((8, 16, 24, 32) if codec == 1 else (32,)):
+            return None
+        if align != channels * (bits // 8) or payload_size % align:
+            return None
+        frames = payload_size // align
+    elif codec in (2, 17) and bits == 4 and len(fmt) >= 20:
+        # MS/IMA ADPCM: bound from block layout, not the optional fact chunk.
+        header = (7 if codec == 2 else 4) * channels
+        initial = 2 if codec == 2 else 1
+        if align <= header:
+            return None
+        per_block = (align - header) * 2 // channels + initial
+        declared = int.from_bytes(fmt[18:20], 'little')
+        if not 0 < declared <= per_block:
+            return None
+        frames = ((payload_size + align - 1) // align) * per_block
+        bits = 16
+    else:
+        return None
+    return frames, rate, channels, bits // 8
+
+
+def _mp3_audio_size(data):
+    pos = frames = 0
+    rate = None
+    if data.startswith(b'ID3'):
+        if len(data) < 10 or any(byte & 128 for byte in data[6:10]):
+            return None
+        pos = 10 + sum(byte << shift for byte, shift in zip(data[6:10], (21, 14, 7, 0)))
+        if data[3] == 4 and data[5] & 16:
+            pos += 10
+    end = len(data)
+    if end >= 128 and data[end - 128:end - 125] == b'TAG':
+        end -= 128
+    while pos + 4 <= end:
+        header = int.from_bytes(data[pos:pos + 4], 'big')
+        version, layer = (header >> 19) & 3, (header >> 17) & 3
+        bitrate, index = (header >> 12) & 15, (header >> 10) & 3
+        if (header >> 21 != 2047 or version == 1 or layer != 1
+                or bitrate not in range(1, 15) or index == 3):
+            return None
+        current_rate = (44100, 48000, 32000)[index] // {3: 1, 2: 2, 0: 4}[version]
+        if rate is not None and current_rate != rate:
+            return None
+        rate = current_rate
+        if version == 3:
+            kbps = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)[bitrate - 1]
+            samples, factor = 1152, 144000
+        else:
+            kbps = (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)[bitrate - 1]
+            samples, factor = 576, 72000
+        pos += factor * kbps // rate + ((header >> 9) & 1)
+        frames += samples
+        if frames > rate * _AUDIO_MAX_SECONDS:
+            return None
+    if pos != end or not frames:
+        return None
+    return frames, rate, 2, 4
+
+
+def _audio_allowed(data, mixer=None):
+    if not data or len(data) > _ASSET_INPUT_LIMIT:
+        return False
+    info = _wav_audio_size(data) if data.startswith(b'RIFF') else _mp3_audio_size(data)
+    if info is None:
+        return False
+    frames, rate, channels, sample_bytes = info
+    mixer_rate, mixer_bits, mixer_channels = mixer or (44100, -16, 2)
+    mixer_frames = (frames * mixer_rate + rate - 1) // rate
+    return (0 < frames <= rate * _AUDIO_MAX_SECONDS
+            and frames * channels * sample_bytes <= _AUDIO_MAX_PCM
+            and mixer_frames * mixer_channels * (abs(mixer_bits) // 8) <= _AUDIO_MAX_PCM)
 
 
 class _FairLock:

@@ -25,7 +25,8 @@ def test_text2speech_extension():
 
     namespace = {}
     exec(compile(code, "<generated>", "exec"), namespace)
-    runtime = namespace["ScratchRuntime"](headless=True, audio=False)
+    runtime = namespace["ScratchRuntime"](
+        headless=True, audio=False, capabilities={'subprocess': True})
     sprite = namespace["TTS"]()
     runtime.add_sprite(sprite)
     spoken = []

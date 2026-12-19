@@ -3,9 +3,195 @@
 
 import os
 import sys
+import json
+import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _support import *
+
+
+def test_sb3_hardening_budgets_missing_assets_and_atomic_output(monkeypatch):
+    from converter import ScratchConverter
+
+    project = make_project({}, name='Safe')
+    project['targets'][0]['costumes'] = [{
+        'assetId': 'asset1', 'dataFormat': 'svg', 'md5ext': 'asset1.svg',
+    }]
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+    converter = ScratchConverter()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = os.path.join(tmp, 'safe.sb3')
+        output = os.path.join(tmp, 'safe.py')
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('project.json', json.dumps(project))
+            archive.writestr('asset1.svg', svg)
+        converter.scratch_to_python(source, output, bundle=False)
+        assert converter.last_status == 'success'
+        assert open(os.path.join(tmp, 'assets', 'asset1.svg'), 'rb').read() == svg
+
+        bad_source = os.path.join(tmp, 'missing.sb3')
+        with zipfile.ZipFile(bad_source, 'w') as archive:
+            archive.writestr('project.json', json.dumps(project))
+        rejected = os.path.join(tmp, 'rejected.py')
+        try:
+            converter.scratch_to_python(bad_source, rejected, bundle=False)
+        except ValueError as error:
+            assert '缺少引用素材' in str(error)
+        else:
+            raise AssertionError('缺少素材必须拒绝')
+        assert not os.path.exists(rejected)
+
+        limited = os.path.join(tmp, 'limited.py')
+        try:
+            converter.scratch_to_python(source, limited, bundle=False,
+                                       max_entries=1)
+        except ValueError as error:
+            assert '条目数' in str(error)
+        else:
+            raise AssertionError('低预算必须拒绝')
+        assert not os.path.exists(limited)
+
+        failing = os.path.join(tmp, 'failure.py')
+        original = converter._publish_conversion
+        monkeypatch.setattr(converter, '_publish_conversion',
+                            lambda *args: (_ for _ in ()).throw(OSError('mock')))
+        try:
+            converter.scratch_to_python(source, failing, bundle=False)
+        except OSError:
+            pass
+        else:
+            raise AssertionError('模拟发布失败应透出')
+        assert not os.path.exists(failing)
+        monkeypatch.setattr(converter, '_publish_conversion', original)
+
+
+def test_host_capabilities_default_deny_and_independent_grants(monkeypatch):
+    import io
+    import types
+    import urllib.request
+    import subprocess
+
+    project = make_project({}, name='Safe')
+    project['extensions'] = ['files', 'localStorage', 'lmsAssets', 'lmsLooksPlus',
+                             'speech', 'clipboard']
+    code = generate_python(parse_scratch_project(project))
+    assert ('# 所需宿主能力: clipboard, host_file_read, host_file_write, '
+            'local_storage, network, subprocess') in code
+    ns = {}
+    exec(compile(code, '<generated test>', 'exec'), ns)
+    calls = []
+    rt = types.SimpleNamespace(capabilities={}, headless=False)
+    monkeypatch.setitem(ns, '_files_pick_file', lambda *args: calls.append('pick'))
+    monkeypatch.setitem(ns, '_files_save', lambda *args: calls.append(('save', args[0])))
+    monkeypatch.setitem(ns, '_localstorage_path', lambda *args: calls.append('storage'))
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: calls.append('process'))
+    monkeypatch.setitem(sys.modules, 'pyttsx3', types.SimpleNamespace(
+        init=lambda: calls.append('speech') or None))
+
+    class Response(io.BytesIO):
+        headers = {'Content-Type': 'text/plain'}
+
+    def opener(redirect):
+        assert redirect.redirect_request(None, None, 302, '', {}, 'ftp://example.invalid/test') is None
+        assert redirect.redirect_request(None, None, 302, '', {}, 'file:///sample') is None
+        calls.append('network')
+        return types.SimpleNamespace(open=lambda *a, **kw: Response(b'http'))
+
+    monkeypatch.setattr(urllib.request, 'build_opener', opener)
+
+    def download(url):
+        return ns['_extension_files'](rt, None, 'files_downloadURL', {'URL': url}, {})
+
+    def add_asset(url):
+        return ns['_extension_asset_manager'](rt, None, 'lmsAssets_addCostume', {'URL': url}, {})
+
+    runtime_cls = ns['ScratchRuntime']
+    tts = runtime_cls.__new__(runtime_cls)
+    tts.capabilities, tts._tts_engine, tts._tts_failed = {}, None, False
+    tts.tts_voice, tts._tts_warned = 'alto', True
+    tts._speak_blocking('sample')
+    assert not tts._speak_windows('sample')
+    ns['_extension_local_storage'](rt, None, 'localstorage_set', {'KEY': 'k', 'VALUE': 'v'}, {})
+    ns['_extension_files'](rt, None, 'files_showPicker', {}, {})
+    download('data:text/plain,sample')
+    add_asset('https://example.invalid/sample.png')
+    rt.capabilities = {'network': True}
+    download('https://example.invalid/sample')
+    add_asset('https://example.invalid/sample.png')
+    assert calls == []
+
+    rt.capabilities = {'host_file_read': True}
+    ns['_extension_files'](rt, None, 'files_showPicker', {}, {})
+    download('data:text/plain,sample')
+    assert calls == ['pick']
+    rt.capabilities = {'host_file_write': True}
+    download('https://example.invalid/sample')
+    download('data:text/plain,sample')
+    assert calls == ['pick', ('save', b'sample')]
+    rt.capabilities['network'] = True
+    download('file:///sample')
+    add_asset('file:///sample.png')
+    assert calls == ['pick', ('save', b'sample')]
+    download('https://example.invalid/sample')
+    add_asset('https://example.invalid/sample.png')
+    assert calls[-3:] == ['network', ('save', b'http'), 'network']
+    tts.capabilities = {'subprocess': True}
+    tts._speak_blocking('sample')
+    assert 'speech' in calls
+
+
+def test_asset_decode_budgets_before_native_decoders(monkeypatch, tmp_path):
+    import io
+    import struct
+    import types
+    import wave
+
+    ns = {}
+    code = generate_python(parse_scratch_project(make_project({}, name='Safe')))
+    exec(compile(code, '<generated test>', 'exec'), ns)
+    pygame = ns['pygame']
+    with monkeypatch.context() as mock:
+        mock.setitem(ns, '_IMAGE_MAX_SIDE', 5)
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>'
+        rt = ns['ScratchRuntime'](headless=True, audio=False, assets_dir=str(tmp_path))
+        (tmp_path / 'small.svg').write_bytes(svg)
+        pixels = pygame.Surface((3, 2))
+        buf = io.BytesIO()
+        pygame.image.save(pixels, buf, 'tiny.png')
+        (tmp_path / 'small.png').write_bytes(buf.getvalue())
+        assert rt._load_image('small.png').get_size() == (3, 2)
+        assert rt._load_image('small.svg').get_size() == (3, 2)
+
+        calls = []
+        mock.setattr(pygame.image, 'load', lambda *a, **kw: calls.append('image'))
+        oversized = buf.getvalue()[:16] + struct.pack('>I', 6) + buf.getvalue()[20:]
+        (tmp_path / 'too-wide.png').write_bytes(oversized)
+        assert rt._load_image('too-wide.png') is None
+        assert rt._load_image('small.svg', 2) is None
+        assert rt.asset_bytes('../small.svg') is None
+
+        for stem, count in (('short', 8), ('long', 16)):
+            with wave.open(str(tmp_path / (stem + '.wav')), 'wb') as sound:
+                sound.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+                sound.writeframes(b'\x00\x00' * count)
+        mock.setitem(ns, '_AUDIO_MAX_SECONDS', 0.0015)
+        mock.setattr(pygame.mixer, 'get_init', lambda: (8000, -16, 1))
+        decoded = types.SimpleNamespace(play=lambda: None, get_length=lambda: 0.001)
+        mock.setattr(pygame.mixer, 'Sound', lambda **kw: calls.append('sound') or decoded)
+        rt.mixer_ready = True
+        sprite = types.SimpleNamespace(sounds=[{'name': name, 'md5ext': name + '.wav'}
+                                              for name in ('short', 'long')])
+        assert rt.play_sound(sprite, 'long') == 0
+        assert calls == []
+        assert rt.play_sound(sprite, 'short') > 0
+        assert calls == ['sound']
+        # A small, silent MPEG-1 Layer III frame exercises frame-based budgeting.
+        frame = b'\xff\xfb\x90\x00' + bytes(413)
+        mock.setitem(ns, '_AUDIO_MAX_SECONDS', 0.03)
+        assert ns['_audio_allowed'](frame)
+        assert not ns['_audio_allowed'](frame * 2)
+        rt.shutdown()
 
 
 def test_variable_shadowing_fidelity():
@@ -259,9 +445,8 @@ def test_new_runtime_extensions():
     import os
 
     namespace_name = "scratch_converter_test_ns"
-    storage_path = os.path.join(
-        os.path.expanduser("~"), ".scratch-converter", "localstorage",
-        namespace_name + ".json")
+    storage_dir = tempfile.TemporaryDirectory()
+    storage_path = os.path.join(storage_dir.name, namespace_name + ".json")
 
     project = make_project({
         "b1": block("event_whenflagclicked", "b2", None, top_level=True),
@@ -328,13 +513,16 @@ def test_new_runtime_extensions():
     code = generate_python(parse_scratch_project(project))
     namespace = {}
     exec(compile(code, "<generated>", "exec"), namespace)
-    runtime = namespace["ScratchRuntime"](headless=True, audio=False)
+    runtime = namespace["ScratchRuntime"](
+        headless=True, audio=False, capabilities={'local_storage': True})
+    namespace['_localstorage_path'] = lambda _runtime: storage_path
     sprite = namespace["ExtSprite"]()
     runtime.add_sprite(sprite)
     try:
         sprite.run()
         runtime.green_flag()
-        for _ in range(30):
+        deadline = time.monotonic() + 3
+        while sprite.win_width == 0 and time.monotonic() < deadline:
             runtime.step()
             time.sleep(0.003)
 
@@ -1361,6 +1549,254 @@ def test_roundtrip_preserves_metadata_and_names():
 
     print("  [PASS] roundtrip 保真通过")
     return True
+
+
+def test_conversion_report_resets_and_tracks_exception_stage(tmp_path, monkeypatch):
+    import pytest
+    import converter as module
+
+    project = make_project({}, name='PrivateSprite')
+    source = tmp_path / 'project.json'
+    source.write_text(json.dumps(project), encoding='utf-8')
+    output = tmp_path / 'out.py'
+    converter = module.ScratchConverter()
+
+    for owner, hook, fault, stage, code, syntax in (
+        (module.ScratchParser, 'parse_project', ValueError('private detail'),
+         'parse', 'invalid_project', 'not_checked'),
+        (converter, '_validate_ir_budget', module.ScratchBudgetError('private detail'),
+         'ir', 'budget_exceeded', 'not_checked'),
+        (module, 'generate_python', RuntimeError('private detail'),
+         'generate', 'generation_failed', 'not_checked'),
+        (module, 'generate_python', None, 'syntax', 'invalid_generated_syntax', 'failed'),
+    ):
+        assert converter.scratch_to_python(source)
+        assert converter.last_status == 'success'
+        with monkeypatch.context() as patch:
+            def fail(*args):
+                raise fault
+
+            patch.setattr(owner, hook, fail if fault else lambda *args: 'private detail =')
+            with pytest.raises(type(fault) if fault else SyntaxError):
+                converter.scratch_to_python(source, output)
+        report = converter.last_report
+        assert converter.last_status == report['status'] == 'failure'
+        assert (report['stage'], report['code']) == (stage, code)
+        assert report['checks']['syntax'] == syntax
+        assert 'private detail' not in json.dumps(report)
+        assert not output.exists() and not report['published']
+
+
+def test_conversion_report_limits_and_legacy_block_shapes(tmp_path):
+    import pytest
+    from converter import ScratchConverter
+
+    project = make_project({'reporter': [12, 'score', 'v1', 10, 20]}, name='Sprite')
+    project['targets'].append({'isStage': True, 'blocks': {
+        'start': block('event_whenflagclicked', 'say', None, top_level=True),
+        'say': block('looks_say', None, 'start', inputs={'MESSAGE': [1, 'literal']}),
+    }})
+    project['meta']['sample'] = '[]{}:,"\\quoted'
+    source = tmp_path / 'project.json'
+    source.write_text(json.dumps(project), encoding='utf-8')
+    converter = ScratchConverter()
+    assert "self.say('literal')" in converter.scratch_to_python(source, max_blocks=3)
+    for options, code, stage in (
+        ({'max_blocks': -1}, 'invalid_arguments', 'arguments'),
+        ({'max_blocks': 2}, 'budget_exceeded', 'input'),
+        ({'max_json_depth': 3}, 'budget_exceeded', 'input'),
+        ({'max_json_nodes': 3}, 'budget_exceeded', 'input'),
+    ):
+        with pytest.raises(ValueError):
+            converter.scratch_to_python(source, **options)
+        assert converter.last_status == 'failure'
+        assert (converter.last_report['code'], converter.last_report['stage']) == (code, stage)
+
+    bad_block = project['targets'][1]['blocks']['say']
+    for field, value in (('fields', {'MESSAGE': {'bad': True}}),
+                         ('inputs', {'MESSAGE': [3, {}]}), ('topLevel', [])):
+        bad_block[field], previous = value, bad_block.get(field)
+        source.write_text(json.dumps(project), encoding='utf-8')
+        with pytest.raises(ValueError):
+            converter.scratch_to_python(source, compatibility=True)
+        assert converter.last_report['code'] == 'invalid_input'
+        bad_block[field] = previous
+
+
+def test_conversion_cli_json_report_and_human_logs(tmp_path):
+    import subprocess
+    from converter import ScratchConverter
+    from pathlib import Path
+
+    cli = Path(sys.modules[ScratchConverter.__module__].__file__)
+
+    def run(*args):
+        return subprocess.run([sys.executable, '-X', 'utf8', str(cli), 'scratch2py',
+                               *map(str, args)], capture_output=True, text=True, encoding='utf-8')
+
+    project = make_project({}, name='PrivateSprite')
+    source = tmp_path / 'private.json'
+    source.write_text(json.dumps(project), encoding='utf-8')
+    success = run(source, tmp_path / 'success.py', '--json-report')
+    assert success.returncode == 0 and not success.stderr
+    assert len(success.stdout.splitlines()) == 1
+    report = json.loads(success.stdout)
+    assert report['status'] == 'success' and report['published']
+    assert report['checks']['runtime_comparison'] == 'not_run'
+
+    human = run(source, tmp_path / 'human.py', '--log-level', 'info')
+    assert human.returncode == 0 and '[转换完成]' in human.stdout
+    logged = run(source, tmp_path / 'logged.py', '--json-report', '-v',
+                 '--log-file', tmp_path / 'debug.log')
+    assert logged.returncode == 0 and len(logged.stdout.splitlines()) == 1
+    assert '生成 Python' in (tmp_path / 'debug.log').read_text(encoding='utf-8')
+
+    result = run('--json-report', '--bad-private-option')
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout)['code'] == 'invalid_arguments'
+    assert 'bad-private-option' not in result.stdout
+
+    project['targets'][0]['blocks'] = {
+        'hat': block('event_whenflagclicked', 'command', None, top_level=True),
+        'command': block('PrivateExtension_command', 'say', 'hat'),
+        'say': block('looks_say', None, 'command', {'MESSAGE': [3, 'expr']}),
+        'expr': block('PrivateExtension_reporter', None, 'say'),
+    }
+    project['targets'].append({'name': 'PrivateStage', 'isStage': True, 'blocks': {
+        'hat': block('PrivateExtension_hat', None, None, top_level=True),
+    }})
+    project['extensions'] = ['PrivateExtension']
+    source.write_text(json.dumps(project), encoding='utf-8')
+    partial = run(source, tmp_path / 'partial.py', '--json-report')
+    strict = run(source, tmp_path / 'strict.py', '--compatibility', '--strict', '--json-report')
+    for result, exit_code, status in ((partial, 3, 'partial'), (strict, 2, 'failure')):
+        assert result.returncode == exit_code and not result.stderr
+        assert len(result.stdout.splitlines()) == 1 and 'Private' not in result.stdout
+        report = json.loads(result.stdout)
+        assert report['status'] == status and report['published'] == (exit_code == 3)
+        assert report['checks']['unsupported']['count'] == 3
+        assert report['checks']['unsupported']['by_target'] == [
+            {'target_index': 0, 'role': 'sprite', 'count': 2, 'semantic_effect': 'unknown'},
+            {'target_index': 1, 'role': 'stage', 'count': 1, 'semantic_effect': 'unknown'},
+        ]
+    assert json.loads(strict.stdout)['code'] == 'unsupported_blocks'
+    assert not (tmp_path / 'strict').exists()
+
+
+def test_conversion_missing_assets_report_in_compatibility_mode(tmp_path):
+    import pytest
+    from converter import ScratchConverter
+
+    project = make_project({}, name='Safe')
+    project['targets'][0]['costumes'] = [{'md5ext': 'missing.svg'}]
+    source = tmp_path / 'project.json'
+    source.write_text(json.dumps(project), encoding='utf-8')
+    converter = ScratchConverter()
+    assert converter.scratch_to_python(source, compatibility=True)
+    assert converter.last_status == 'partial'
+    assert not converter.last_report['published']  # No output requested.
+    assert converter.last_report['checks']['assets'] == {
+        'status': 'missing', 'present_count': 0, 'missing_count': 1,
+    }
+    with pytest.raises(ValueError, match='缺少引用素材'):
+        converter.scratch_to_python(source, compatibility=True, strict=True)
+    assert converter.last_status == 'failure'
+    assert (converter.last_report['stage'], converter.last_report['code']) == (
+        'assets', 'missing_assets')
+
+
+def test_conversion_rolls_back_after_real_partial_publish(tmp_path, monkeypatch):
+    import pytest
+    from pathlib import Path
+    import converter as module
+
+    project = make_project({}, name='Sprite')
+    project['targets'][0]['costumes'] = [{'md5ext': 'image.svg'}]
+    source = tmp_path / 'project.sb3'
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.writestr('project.json', json.dumps(project))
+        archive.writestr('image.svg', b'asset')
+    converter = module.ScratchConverter()
+    monkeypatch.setattr(module, 'generate_modules', lambda *args: (
+        'pass', {'dep.py': 'pass', 'other.py': 'pass'}))
+    real_link = os.link
+
+    def make_failure(replace):
+        def fail_entry(src, dst):
+            target = Path(dst)
+            if target.name != 'main.py':
+                return real_link(src, dst)
+            root = target.parent
+            assert (root / 'assets' / 'image.svg').read_bytes() == b'asset'
+            assert (root / 'dep.py').read_text() == 'pass'
+            assert (root / 'other.py').read_text() == 'pass'
+            if replace:
+                replacement = root / 'replacement'
+                replacement.write_text('new owner')
+                replacement.replace(root / 'dep.py')
+                target.write_text('existing owner')
+                return real_link(src, dst)  # Real no-overwrite collision after partial publication.
+            raise OSError('injected entry failure')
+        return fail_entry
+
+    for replace in (False, True):
+        dest = tmp_path / str(replace)
+        dest.mkdir()
+        unrelated = dest / 'old.txt'
+        unrelated.write_text('keep')
+        monkeypatch.setattr(os, 'link', make_failure(replace))
+        with pytest.raises(FileExistsError if replace else OSError):
+            converter.scratch_to_python(source, dest / 'main.py', split=True, bundle=False)
+        assert converter.last_status == 'failure'
+        assert converter.last_report['stage'] == 'publish'
+        assert converter.last_report['code'] == ('output_conflict' if replace else 'publish_failed')
+        assert not converter.last_report['published']
+        assert unrelated.read_text() == 'keep'
+        if replace:
+            assert (dest / 'dep.py').read_text() == 'new owner'
+            assert (dest / 'main.py').read_text() == 'existing owner'
+            assert {p.name for p in dest.iterdir()} == {'old.txt', 'dep.py', 'main.py'}
+        else:
+            assert list(dest.iterdir()) == [unrelated]
+
+
+def test_conversion_bundle_publish_preserves_late_destination(tmp_path, monkeypatch):
+    import pytest
+    from pathlib import Path
+    from converter import ScratchConverter
+
+    source = tmp_path / 'project.json'
+    source.write_text(json.dumps(make_project({}, name='Safe')), encoding='utf-8')
+    output = tmp_path / 'main.py'
+    target = tmp_path / 'main'
+    converter = ScratchConverter()
+
+    if os.name == 'nt':
+        real_rename = os.rename
+
+        def collide(src, dst):
+            assert Path(src, 'main.py').is_file()  # All staging done; nothing has been published.
+            target.mkdir()
+            (target / 'main.py').write_text('keep')
+            return real_rename(src, dst)
+
+        monkeypatch.setattr(os, 'rename', collide)
+    else:
+        real_mkdir = os.mkdir
+
+        def collide(path, *args, **kwargs):
+            if Path(path) == target:
+                real_mkdir(path)
+                (target / 'main.py').write_text('keep')
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'mkdir', collide)
+
+    with pytest.raises(FileExistsError):
+        converter.scratch_to_python(source, output, bundle=True)
+    assert (target / 'main.py').read_text() == 'keep'
+    assert converter.last_report['code'] == 'output_conflict'
+    assert not list(tmp_path.glob('.scratch-convert-*'))
 
 
 TESTS = [

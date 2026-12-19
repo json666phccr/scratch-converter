@@ -48,17 +48,15 @@ def _ext_apply_costume_svg(runtime, sprite, index, text):
         return
     costume = costumes[index % len(costumes)]
     key = costume.get('md5ext') or costume.get('name')
-    try:
-        import cairosvg
-        # 与当前窗口渲染倍率保持一致，避免替换造型后尺寸变小
-        scale = max(1.0, getattr(runtime, 'render_scale', 1.0))
-        png = cairosvg.svg2png(bytestring=text.encode('utf-8'), scale=scale)
-        image = pygame.image.load(io.BytesIO(png))
-        runtime.costume_cache[key] = image.convert_alpha()
+    if len(text) > _ASSET_INPUT_LIMIT:
+        return
+    scale = min(runtime.render_scale, runtime._costume_scale_cap(key))
+    image = runtime._render_svg_data(text.encode('utf-8', 'replace'), scale,
+                                     runtime.use_cairosvg)
+    if image is not None:
+        runtime.costume_cache[key] = image
         runtime.costume_image_scales[key] = scale
-        runtime.costume_cache_scales[(key, scale)] = runtime.costume_cache[key]
-    except Exception:
-        pass
+        runtime.costume_cache_scales[(key, scale)] = image
 
 
 def _extension_looks_plus(runtime, sprite, opcode, inputs, fields):
@@ -197,9 +195,11 @@ def _extension_looks_plus(runtime, sprite, opcode, inputs, fields):
             costume.get('md5ext') or costume.get('name'))
         if override is not None:
             raw = override.encode('utf-8')
-        else:
+        elif runtime.project_assets_only or _host_file_allowed(runtime, 'read'):
             raw = runtime.asset_bytes(costume.get('md5ext')
                                       or costume.get('name'))
+        else:
+            return ''
         if raw is None:
             return ''
         if content_type == 'dataURI':

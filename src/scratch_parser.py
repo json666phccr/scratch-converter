@@ -21,6 +21,63 @@ from runtime_code import (
     EVENT_METHOD_NAMES, EVENT_METHOD_PREFIXES, SPRITE_METHOD_NAMES,
     safe_procedure_method,
 )
+from runtime_code.extensions import HANDLER_GROUPS
+
+
+_BUNDLED_EXTENSION_IDS = {key.lower() for key in HANDLER_GROUPS} | {
+    alias.lower() for _, aliases in HANDLER_GROUPS.values() for alias in aliases
+}
+
+
+class ScratchBudgetError(ValueError):
+    """项目超过解析预算。"""
+
+
+def load_bounded_json(text, max_depth, max_nodes):
+    """在解码前限制容器深度和结构大小；字符串内的标点不计入。"""
+    depth = separators = 0
+    in_string = False
+    escaped_until = -1
+    for match in re.finditer(r'["\\{}\[\],:]', text):
+        pos = match.start()
+        char = match[0]
+        if in_string:
+            if pos <= escaped_until:
+                continue
+            if char == '\\':
+                escaped_until = pos + 1
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '{[':
+            depth += 1
+            if depth > max_depth:
+                raise ScratchBudgetError('JSON 层数超出预算')
+        elif char in '}]':
+            depth -= 1
+            if depth < 0:
+                raise ValueError('无效 JSON 结构')
+        else:
+            separators += 1
+            if separators >= 2 * max_nodes:
+                raise ScratchBudgetError('JSON 节点数超出预算')
+    try:
+        data = json.loads(text)
+    except RecursionError as error:
+        raise ScratchBudgetError('JSON 层数超出解码器预算') from error
+    todo = [data]
+    nodes = 0
+    while todo:
+        item = todo.pop()
+        nodes += 1
+        if isinstance(item, dict):
+            todo.extend(item.values())
+        elif isinstance(item, list):
+            todo.extend(item)
+        if nodes + len(todo) > max_nodes:
+            raise ScratchBudgetError('JSON 节点数超出预算')
+    return data
 
 
 class ScratchBlockRaw:
@@ -257,7 +314,18 @@ def proccode_arg_types(proccode: str, count: int) -> List[str]:
 class ScratchParser:
     """将Scratch JSON解析为ProjectIR"""
 
-    def __init__(self):
+    def __init__(self, *, max_ir_depth=80, max_ir_nodes=100000,
+                 max_json_depth=64, max_json_nodes=500000,
+                 bundled_extensions_only=False):
+        self.bundled_extensions_only = bundled_extensions_only
+        self.max_ir_depth = max_ir_depth
+        self.max_ir_nodes = max_ir_nodes
+        self.max_json_depth = max_json_depth
+        self.max_json_nodes = max_json_nodes
+        self._active_blocks = set()
+        self._visits = 0
+        self._target_skipped = set()
+        self.unsupported_by_target = []
         self.raw_blocks: Dict[str, ScratchBlockRaw] = {}
         self.unsupported: Dict[str, int] = {}
         self.extensions = set()
@@ -399,7 +467,11 @@ class ScratchParser:
 
     def _extension_namespace(self, opcode: str) -> Optional[str]:
         prefix = opcode.split('_', 1)[0]
-        return prefix if prefix in self.extensions else None
+        if prefix not in self.extensions:
+            return None
+        if self.bundled_extensions_only and prefix.lower() not in _BUNDLED_EXTENSION_IDS:
+            return None
+        return prefix
 
     def _parse_extension_inputs(self, raw: ScratchBlockRaw):
         inputs = []
@@ -446,20 +518,35 @@ class ScratchParser:
             fields[name] = value
         return inputs, fields
 
-    def _warn_unsupported(self, opcode: str):
-        self.unsupported[opcode] = self.unsupported.get(opcode, 0) + 1
+    def _warn_unsupported(self, raw: ScratchBlockRaw):
+        # Count actual skipped block IDs once, even if a reporter is visited twice.
+        self._target_skipped.add(raw.id)
 
-    @staticmethod
-    def _json_list(value: Any) -> list:
-        if isinstance(value, list):
-            return value
+    def _enter_block(self, raw):
+        self._visits += 1
+        if self._visits > self.max_ir_nodes or len(self._active_blocks) >= self.max_ir_depth:
+            raise ScratchBudgetError('积木展开超出预算')
+        if raw.id in self._active_blocks:
+            raise ValueError('积木引用形成环')
+        self._active_blocks.add(raw.id)
+
+    def _decode_json(self, text):
+        return load_bounded_json(text, self.max_json_depth, self.max_json_nodes)
+
+    def _json_list(self, value: Any) -> list:
         if isinstance(value, str):
             try:
-                parsed = json.loads(value)
-                return parsed if isinstance(parsed, list) else []
+                value = self._decode_json(value)
+            except ScratchBudgetError:
+                raise
             except (ValueError, TypeError):
                 return []
-        return []
+        if not isinstance(value, list):
+            return []
+        self._visits += len(value)
+        if self._visits > self.max_ir_nodes:
+            raise ScratchBudgetError('自制积木参数超出预算')
+        return value
 
     def _parse_turbowarp_options(self, json_data: Dict) -> Dict[str, Any]:
         """读取TurboWarp保存在注释里的高级选项（// _twconfig_）"""
@@ -474,7 +561,9 @@ class ScratchParser:
                 if start < 0 or end <= start:
                     continue
                 try:
-                    data = json.loads(text[start:end + 1])
+                    data = self._decode_json(text[start:end + 1])
+                except ScratchBudgetError:
+                    raise
                 except (ValueError, TypeError):
                     continue
                 if isinstance(data, dict):
@@ -551,9 +640,19 @@ class ScratchParser:
         self._prepare_global_names(json_data)
         project.runtime_options = self._parse_turbowarp_options(json_data)
 
-        for target_data in json_data.get('targets', []):
+        self._visits = 0
+        self.unsupported_by_target = []
+        for target_index, target_data in enumerate(json_data.get('targets', [])):
+            self._target_skipped = set()
             sprite = self.parse_sprite(target_data)
             project.add_sprite(sprite)
+            counts: Dict[str, int] = {}
+            for block_id in self._target_skipped:
+                opcode = self.raw_blocks[block_id].opcode
+                counts[opcode] = counts.get(opcode, 0) + 1
+            for opcode, count in sorted(counts.items()):
+                self.unsupported[opcode] = self.unsupported.get(opcode, 0) + count
+                self.unsupported_by_target.append((target_index, sprite.name, opcode, count))
 
         project.warnings = dict(self.unsupported)
         project.extensions = set(self.extensions)
@@ -656,6 +755,15 @@ class ScratchParser:
             if raw.opcode not in HAT_OPCODES \
                     and raw.opcode != 'procedures_definition' \
                     and raw.opcode.lower() not in EXTENSION_HAT_OPCODES:
+                if (not raw.shadow and (raw.opcode.startswith('event_when') or (
+                        self.bundled_extensions_only and raw.top_level
+                        and raw.opcode not in OPCODE_TO_BLOCK_TYPE
+                        and raw.opcode not in EXPRESSION_OPCODES
+                        and raw.opcode != 'procedures_prototype'
+                        and self._extension_namespace(raw.opcode) is None))):
+                    # An unknown top-level opcode might be an extension hat. Do not
+                    # claim the script would run, or try to interpret its stack.
+                    self._warn_unsupported(raw)
                 continue
             stmt = self.parse_statement_chain(raw)
             if stmt:
@@ -665,23 +773,30 @@ class ScratchParser:
 
     def parse_statement_chain(self, raw: ScratchBlockRaw) -> Optional[Statement]:
         """解析一个语句链"""
-        if raw is None:
-            return None
-
-        stmt = self.parse_single_block(raw)
-        if stmt is None:
-            return None
-
-        # 自制积木定义在Scratch中把函数体存放在next链里，
-        # parse_single_block已经把整条链收进body，这里不能再重复挂接next。
-        if stmt.type == BlockType.PROCEDURE_DEFINE:
-            return stmt
-
-        # 解析下一个块
-        if raw.next_id and raw.next_id in self.raw_blocks:
-            stmt.next = self.parse_statement_chain(self.raw_blocks[raw.next_id])
-
-        return stmt
+        head = tail = None
+        seen = set()
+        while raw is not None:
+            if raw.id in seen:
+                raise ValueError('积木引用形成环')
+            seen.add(raw.id)
+            self._enter_block(raw)
+            try:
+                stmt = self.parse_single_block(raw)
+            finally:
+                self._active_blocks.remove(raw.id)
+            if stmt is None:
+                self._warn_unsupported(raw)
+            else:
+                if tail is None:
+                    head = stmt
+                else:
+                    tail.next = stmt
+                tail = stmt
+                # 自制积木定义已把 next 链接收为函数体。
+                if stmt.type == BlockType.PROCEDURE_DEFINE:
+                    break
+            raw = self.raw_blocks.get(raw.next_id)
+        return head
 
     def parse_single_block(self, raw: ScratchBlockRaw) -> Optional[Statement]:
         """解析单个Scratch块"""
@@ -714,12 +829,7 @@ class ScratchParser:
         block_type = OPCODE_TO_BLOCK_TYPE.get(opcode, BlockType.UNKNOWN)
 
         if block_type == BlockType.UNKNOWN:
-            # 尝试根据前缀猜测
-            if opcode.startswith('event_'):
-                block_type = BlockType.COMMENT  # 降级为注释
-            else:
-                self._warn_unsupported(opcode)
-                return None
+            return None
 
         stmt = Statement(type=block_type)
         # 调试器需要原始积木 ID / opcode；生成器不会读取这两个键
@@ -1114,8 +1224,7 @@ class ScratchParser:
             stmt.extra['text'] = text
 
         else:
-            # 未实现语句，跳过但记录到转换报告
-            self._warn_unsupported(opcode)
+            # 调用方记录未实现语句，并继续解析后续积木。
             return None
 
         return stmt
@@ -1413,6 +1522,13 @@ class ScratchParser:
 
     def parse_expression_block(self, raw: ScratchBlockRaw) -> Expr:
         """解析表达式块为Expr"""
+        self._enter_block(raw)
+        try:
+            return self._parse_expression_block(raw)
+        finally:
+            self._active_blocks.remove(raw.id)
+
+    def _parse_expression_block(self, raw: ScratchBlockRaw) -> Expr:
         opcode = raw.opcode
 
         # 音乐扩展的菜单shadow块
@@ -1719,7 +1835,7 @@ class ScratchParser:
 
         else:
             # 未知表达式，记录到转换报告
-            self._warn_unsupported(opcode)
+            self._warn_unsupported(raw)
             return make_string('')
 
     def _default_to_expr(self, default: Any) -> Expr:

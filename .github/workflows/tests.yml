@@ -15,9 +15,40 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pygame
+          python -m pip install pygame pytest
       - name: Run tests
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
         run: python tests/test_all.py
+      - name: Run pytest fixture regressions
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: >-
+          python -m pytest -q
+          tests/test_regressions.py::test_sb3_hardening_budgets_missing_assets_and_atomic_output
+          tests/test_regressions.py::test_host_capabilities_default_deny_and_independent_grants
+          tests/test_regressions.py::test_asset_decode_budgets_before_native_decoders
+          tests/test_runtime_core.py::test_converter_rolls_back_after_publication_starts
+          tests/test_runtime_core.py::test_converter_cli_reports_actual_skips_and_redacts_strict_failure
+          tests/test_runtime_core.py::test_converter_budget_and_compile_failures_do_not_publish
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        id: setup-reference-node
+        with:
+          node-version: "24"
+      - name: Install official Scratch VM into runner temp
+        id: install-reference-vm
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'scratch-reference-vm'
+          npm.cmd install --prefix $prefix --no-save --no-package-lock --ignore-scripts --no-audit --no-fund scratch-vm@5.0.300
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SCRATCH_VM_PREFIX=$prefix" >> $env:GITHUB_ENV
+      - name: Run pytest official Scratch VM comparison
+        shell: pwsh
+        run: |
+          if (-not $env:SCRATCH_VM_PREFIX) { throw 'Missing official Scratch VM install prefix' }
+          python -m pytest -q tests/test_reference_scratch_vm.py tests/test_reference_scratch_vm_semantics.py
+          exit $LASTEXITCODE

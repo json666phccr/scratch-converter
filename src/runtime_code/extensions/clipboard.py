@@ -6,7 +6,8 @@
 def _clipboard_read(runtime):
     text = ''
     try:
-        if pygame is not None and getattr(runtime, '_scrap_ready', False):
+        if (pygame is not None and runtime.capabilities.get('clipboard', False)
+                and getattr(runtime, '_scrap_ready', False)):
             data = pygame.scrap.get(pygame.SCRAP_TEXT)
             if data:
                 text = data.decode('utf-8', 'replace').rstrip('\x00')
@@ -20,7 +21,8 @@ def _clipboard_read(runtime):
 def _clipboard_write(runtime, text):
     runtime._clipboard_text = text
     try:
-        if pygame is not None and getattr(runtime, '_scrap_ready', False):
+        if (pygame is not None and runtime.capabilities.get('clipboard', False)
+                and getattr(runtime, '_scrap_ready', False)):
             pygame.scrap.put(pygame.SCRAP_TEXT, text.encode('utf-8'))
     except Exception:
         pass

@@ -71,6 +71,8 @@ def _extension_window_controls(runtime, sprite, opcode, inputs, fields):
     if key.endswith('isfullscreen'):
         return bool(getattr(runtime, 'fullscreen', False))
     if key.endswith('windowtitle'):
+        if runtime.headless:
+            return runtime.user_window_title
         try:
             return pygame.display.get_caption()[0]
         except Exception:

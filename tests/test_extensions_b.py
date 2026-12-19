@@ -209,7 +209,7 @@ def test_looks_plus_extension():
 
     assets = tempfile.mkdtemp()
     runtime = namespace["ScratchRuntime"](headless=True, audio=False,
-                                          assets_dir=assets)
+                                          assets_dir=assets, project_assets_only=True)
     sprite_a_obj = namespace["A"]()
     sprite_b_obj = namespace["B"]()
     runtime.add_sprite(sprite_a_obj)
